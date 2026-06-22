@@ -109,7 +109,57 @@ The following items are **explicitly excluded** from V1 and may be addressed in 
 
 ---
 
-## 8. V1 Success Criteria
+## 8. UI Design Model (V1)
+
+The V1 user interface is defined by the interactive design model at
+[`docs/design/dvrec-v1-design.html`](../design/dvrec-v1-design.html) (open in a browser).
+It is a single-window desktop layout with a custom title bar and three working columns.
+
+### 8.1 Layout overview
+
+```
+┌──────────────────────────────────────────────────────────────────────────┐
+│ dvrec · Mini DV Digitizer            ● Firewire connected        —  ▢  ✕   │
+├───────────────┬──────────────────────────────────┬────────────────────────┤
+│ SOURCE        │            LIVE PREVIEW           │ OUTPUT                 │
+│  ⟳ Scan       │      DV stream · 720 × 576        │  Destination folder    │
+│  [device …]   │   ┌────────────────────────────┐  │   [ path …  ] Browse   │
+│               │   │        NO SIGNAL           │  │  File name [ … ].mp4   │
+│ CASSETTE      │   │   (timecode overlay)       │  │  Format                │
+│  Recorded     │   └────────────────────────────┘  │   ◉ MP4 · H.264        │
+│  14 JUL 2003  │                                   │   ○ AVI — soon         │
+│  Standard     │   TAPE POSITION                   │   ○ MOV — soon         │
+│   PAL · DV    │   ◀◀   ▶/❚❚   ■   ▶▶              │   ○ MKV — soon         │
+│  Mode         │                                   │                        │
+│   SP · 25 fps │   L ▮▮▮▮▮▯▯▯   R ▮▮▮▮▯▯▯▯ (audio) │ RECORDING              │
+│  Tape length  │                                   │  ● REC / PAUSED / READY│
+│   60 min      │                                   │  00:00:00 (duration)   │
+│  (date/time   │                                   │  [ Start recording ]   │
+│   embedded)   │                                   │  [❚❚ Pause][■ Stop]    │
+└───────────────┴──────────────────────────────────┴────────────────────────┘
+```
+
+### 8.2 Panel → feature mapping
+
+| Panel | Key UI elements | PRD feature | Issue |
+|-------|-----------------|-------------|-------|
+| Header / status | App title, `Firewire connected` indicator, window controls | App shell | #1 |
+| **Source** | `⟳ Scan`, detected device list (name + sub-label), selected ✓ | 3.1 Source detection & selection | #4 |
+| **Cassette** | `Recorded` date (`14 JUL 2003 · 21:30`), `Standard PAL · DV`, `Mode SP · 25 fps`, `Tape length 60 min`, note: "Recording date & time are read from the stream and embedded into the MP4." | 3.5 Cassette metadata | #11 |
+| **Live Preview** | `DV stream · 720 × 576`, `NO SIGNAL` / timecode overlay (`14 JUL 2003 · 21:30:05`) | 3.2 Real-time video preview | #3, #5 |
+| L / R meters | Stereo audio level meters under the preview | 3.2 Real-time audio preview | #6 |
+| **Tape position** | Transport buttons `◀◀` rewind, `▶/❚❚` play-pause, `■` stop, `▶▶` fast-forward | 3.3 Camera controls | #7 |
+| **Output** | `Destination folder` + `Browse`, `File name` + `.mp4`, `Format` (MP4 · H.264 selectable; AVI/MOV/MKV disabled "— soon") | 3.4 Recording setup | #8 |
+| **Recording** | `REC / PAUSED / READY` status, duration counter, `Start recording`, `❚❚ Pause`, `■ Stop`, `Resume`, save confirmation | 3.4 Recording, 3.5 Duration counter | #8, #9, #10 |
+
+### 8.3 Visual language
+
+- Light background (`#faf9f5`), dark-navy preview area (`#162e52`), monospace (`JetBrains Mono`) for technical readouts (timecode, format, dimensions).
+- Disabled / future formats are shown but greyed with a "— soon" suffix, reinforcing the V1 MP4-only scope.
+
+---
+
+## 9. V1 Success Criteria
 
 - The user can connect a Mini DV camera via Firewire and detect it in the application.
 - Video and audio preview works in real time without significant delay.
