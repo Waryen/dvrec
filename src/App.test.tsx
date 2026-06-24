@@ -23,4 +23,12 @@ describe("App shell", () => {
     expect(await screen.findByText("dvrec v0.1.0")).toBeInTheDocument();
     expect(invokeMock).toHaveBeenCalledWith("get_app_info");
   });
+
+  it("surfaces an error when the IPC command rejects", async () => {
+    invokeMock.mockRejectedValue("boom");
+    render(<App />);
+    expect(
+      await screen.findByText(/Failed to load app info: boom/),
+    ).toBeInTheDocument();
+  });
 });

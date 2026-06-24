@@ -9,9 +9,12 @@ interface AppInfo {
 
 function App() {
   const [info, setInfo] = useState<AppInfo | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    invoke<AppInfo>("get_app_info").then(setInfo);
+    invoke<AppInfo>("get_app_info")
+      .then(setInfo)
+      .catch((e) => setError(String(e)));
   }, []);
 
   return (
@@ -19,7 +22,11 @@ function App() {
       <h1>dvrec</h1>
       <p>Mini DV / DV video cassette digitization</p>
       <footer className="app-info">
-        {info ? `${info.name} v${info.version}` : "Loading…"}
+        {error
+          ? `Failed to load app info: ${error}`
+          : info
+            ? `${info.name} v${info.version}`
+            : "Loading…"}
       </footer>
     </main>
   );
