@@ -1,0 +1,4 @@
+# Build scripts are blocked by default in pnpm 10+; allow esbuild's.
+# `allowBuilds` replaced `onlyBuiltDependencies` in pnpm 11.
+allowBuilds:
+  esbuild: true

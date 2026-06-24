@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Walking skeleton CI: build the Windows app and run both the Rust and
+# frontend test suites on every push to main and every pull request.
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Frontend tests (Vitest)
+        run: pnpm test
+
+      - name: Rust tests (cargo test)
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Windows app (tauri build)
+        run: pnpm tauri build
+
+      # Prove the bundled app actually launches a window and completes the
+      # get_app_info IPC round-trip, driving the real binary via WebView2.
+      - name: Install tauri-driver
+        run: cargo install tauri-driver --locked
+
+      - name: Install smoke-test dependencies
+        run: npm ci --prefix webdriver
+
+      - name: Windows smoke test (launch + IPC)
+        run: npm test --prefix webdriver
+        env:
+          TAURI_APP_BINARY: ${{ github.workspace }}\src-tauri\target\release\dvrec.exe
