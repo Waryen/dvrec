@@ -22,7 +22,7 @@ domain features (source detection, preview, recording) exist yet.
 
 ## Prerequisites
 
-- **Node.js** 20+ and **pnpm** 11.9.0 (`npm i -g pnpm@11.9.0`; or `corepack enable`, which honors the pinned `packageManager` field)
+- **Node.js** 24.11.1 (pinned in `.node-version` and `package.json`'s `volta` field) and **pnpm** 11.9.0 (`npm i -g pnpm@11.9.0`; or `corepack enable`, which honors the pinned `packageManager` field)
 - **Rust** (stable) via [rustup](https://rustup.rs)
 - Tauri's system prerequisites — see <https://tauri.app/start/prerequisites/>.
   On Windows this means the **WebView2** runtime (preinstalled on Windows 10/11) and the
