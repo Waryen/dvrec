@@ -13,6 +13,9 @@ export default defineConfig(async () => ({
     environment: "jsdom",
     globals: true,
     setupFiles: ["./src/test/setup.ts"],
+    // Only the frontend unit/component tests. The WebDriver smoke test under
+    // webdriver/ runs via Mocha + tauri-driver, not Vitest.
+    include: ["src/**/*.{test,spec}.{ts,tsx}"],
   },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
