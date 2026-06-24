@@ -41,3 +41,16 @@ jobs:
 
       - name: Build Windows app (tauri build)
         run: pnpm tauri build
+
+      # Prove the bundled app actually launches a window and completes the
+      # get_app_info IPC round-trip, driving the real binary via WebView2.
+      - name: Install tauri-driver
+        run: cargo install tauri-driver --locked
+
+      - name: Install smoke-test dependencies
+        run: npm ci --prefix webdriver
+
+      - name: Windows smoke test (launch + IPC)
+        run: npm test --prefix webdriver
+        env:
+          TAURI_APP_BINARY: ${{ github.workspace }}\src-tauri\target\release\dvrec.exe

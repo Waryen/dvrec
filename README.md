@@ -58,6 +58,19 @@ Backend (Rust):
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
+End-to-end smoke test (Windows only) — launches the built app through WebDriver
+and asserts the window renders the backend `name vX.Y.Z` over IPC. Requires
+[`tauri-driver`](https://v2.tauri.app/develop/tests/webdriver/) and Microsoft
+Edge Driver. Build the app first, then:
+
+```sh
+cargo install tauri-driver --locked
+npm ci --prefix webdriver
+npm test --prefix webdriver
+```
+
+CI runs this automatically on `windows-latest` after `tauri build`.
+
 ## Build the Windows app
 
 ```sh
