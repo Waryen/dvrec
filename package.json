@@ -1,0 +1,7 @@
+{
+  "name": "dvrec",
+  "private": true,
+  "volta": {
+    "node": "24.11.1"
+  }
+}
