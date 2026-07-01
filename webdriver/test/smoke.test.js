@@ -1,3 +1,4 @@
+import net from "net";
 import os from "os";
 import path from "path";
 import { expect } from "chai";
@@ -6,6 +7,34 @@ import { Builder, By, Capabilities } from "selenium-webdriver";
 import { fileURLToPath } from "url";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
+
+// tauri-driver binds :4444 a short, variable moment after it is spawned. The
+// Selenium Builder makes a single new-session request with no retry, so
+// connecting immediately races the server and fails with ECONNREFUSED. Poll
+// the port until it accepts a connection before building the driver.
+function waitForPort(port, host, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve, reject) => {
+    const attempt = () => {
+      const socket = net.connect(port, host);
+      socket.once("connect", () => {
+        socket.destroy();
+        resolve();
+      });
+      socket.once("error", () => {
+        socket.destroy();
+        if (Date.now() >= deadline) {
+          reject(
+            new Error(`tauri-driver did not listen on ${host}:${port} in ${timeoutMs}ms`),
+          );
+        } else {
+          setTimeout(attempt, 200);
+        }
+      });
+    };
+    attempt();
+  });
+}
 
 // Path to the built application binary. CI sets TAURI_APP_BINARY to the
 // release binary produced by `tauri build`; fall back to the conventional
@@ -55,6 +84,9 @@ before(async function () {
       process.exit(1);
     }
   });
+
+  // Wait for tauri-driver to start listening before opening a session.
+  await waitForPort(4444, "127.0.0.1", 30000);
 
   const capabilities = new Capabilities();
   capabilities.set("tauri:options", { application });

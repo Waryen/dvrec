@@ -1,5 +1,10 @@
 # Preview transport: MJPEG video stream + native audio with metering over IPC
 
+> **Superseded in part by [ADR-0005](0005-preview-frames-over-ipc-channel.md):** the MJPEG /
+> custom-async-URI *video transport* below is not achievable on Tauri 2.11 (its scheme responder
+> delivers a single finite body). Video now ships as JPEG frames over an IPC Channel. The intent
+> here — raw pixels off the wire, native audio, real-time pacing — still holds.
+
 Decoded **video** reaches the UI as an **MJPEG stream over a custom Tauri async URI scheme**
 (`register_asynchronous_uri_scheme_protocol`) consumed by an `<img>`. This keeps the UI fully in
 React while moving ~41 MB/s of PAL pixels *off* the JSON IPC path onto a channel the webview
