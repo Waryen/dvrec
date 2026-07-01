@@ -1,0 +1,64 @@
+name: Windows artifact
+
+# Manual build of the Windows app that uploads the raw dvrec.exe as a
+# downloadable artifact, so it can be tested on a Windows machine without a
+# clone/build. Kept separate from ci.yml (the push/PR test gate) on purpose.
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch (or ref) to build; defaults to the triggering ref
+        required: false
+        type: string
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      # Build the requested branch (even one predating this workflow); fall
+      # back to the ref this run was dispatched against.
+      - name: Resolve target ref
+        id: ref
+        shell: bash
+        run: |
+          ref="${{ inputs.branch || github.ref_name }}"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "slug=${ref//\//-}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.ref.outputs.ref }}
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      # mock-source only for now — the real Firewire source is unimplemented!(),
+      # so there is no non-mock artifact yet. --no-bundle skips NSIS/MSI
+      # installers; we ship the raw exe. A compile error fails here (no
+      # artifact) as a safety net; the branch's own ci.yml is the test gate.
+      - name: Build Windows app (mock source, no installers)
+        run: pnpm tauri build --features mock-source --no-bundle
+
+      - name: Upload dvrec.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: dvrec-windows-${{ steps.ref.outputs.slug }}-${{ github.run_number }}
+          path: src-tauri/target/release/dvrec.exe
+          retention-days: 7
