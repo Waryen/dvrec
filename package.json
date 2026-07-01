@@ -9,6 +9,8 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
+    "tauri:mock": "tauri dev --features mock-source",
+    "tauri:build:mock": "tauri build --features mock-source",
     "test": "vitest run",
     "test:watch": "vitest"
   },

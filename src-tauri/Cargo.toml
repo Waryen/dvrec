@@ -22,4 +22,10 @@ tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+
+[features]
+# Selects the hardware-free MockDvSource that replays a bundled synthetic DV
+# clip, so the pipeline runs in dev/CI with no Firewire card (issue #3).
+mock-source = []
 
