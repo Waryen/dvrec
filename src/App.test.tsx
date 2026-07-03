@@ -10,7 +10,19 @@ vi.mock("@tauri-apps/api/core", () => ({
 describe("App shell", () => {
   beforeEach(() => {
     invokeMock.mockReset();
-    invokeMock.mockResolvedValue({ name: "dvrec", version: "0.1.0" });
+    // The shell hosts panels with their own IPC traffic; answer each command
+    // with its own shape.
+    invokeMock.mockImplementation((command: unknown) =>
+      command === "get_app_info"
+        ? Promise.resolve({ name: "dvrec", version: "0.1.0" })
+        : Promise.resolve({ sources: [], activeId: null }),
+    );
+  });
+
+  it("hosts the source panel next to the preview", async () => {
+    render(<App />);
+    expect(await screen.findByText("SOURCE")).toBeInTheDocument();
+    expect(screen.getByText("LIVE PREVIEW")).toBeInTheDocument();
   });
 
   it("renders the app name and version returned from the backend", async () => {
