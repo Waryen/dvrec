@@ -150,11 +150,23 @@ impl DvFrame {
     }
 }
 
+/// One poll of a [`DvSource`]: the next raw DV frame, or an explicit report
+/// that no usable signal is available right now (no tape, stopped deck,
+/// dropout). Signal loss is a state to render, not the end of the stream —
+/// the pipeline keeps polling and recovers when frames flow again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DvSignal {
+    Frame(DvFrame),
+    NoSignal,
+}
+
 /// The backend abstraction over a connected DV device: it emits raw DV frames.
 /// (Transport control and cassette metadata are out of scope for issue #3.)
 pub trait DvSource {
-    /// Returns the next raw DV frame in the stream, or `None` when exhausted.
-    fn next_frame(&mut self) -> Option<DvFrame>;
+    /// Polls the source for its next frame; a source never "ends" — it either
+    /// yields a frame or reports that the signal is currently lost. A source
+    /// that disappears entirely is handled above, by the registry's rescan.
+    fn next_signal(&mut self) -> DvSignal;
 }
 
 /// Identity of an enumerable DV source, as shown in the UI's source list.

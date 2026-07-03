@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use image::{codecs::jpeg::JpegEncoder, ExtendedColorType};
 
 use super::decoder::RgbImage;
-use super::{DvDecoder, DvSource};
+use super::{DvDecoder, DvSignal, DvSource};
 
 /// Encodes a decoded frame as JPEG bytes for the preview stream.
 pub fn encode_jpeg(image: &RgbImage) -> Vec<u8> {
@@ -96,7 +96,10 @@ impl PreviewController {
             return None;
         }
         let mut pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
-        let frame = pipeline.source.as_mut()?.next_frame()?;
+        let frame = match pipeline.source.as_mut()?.next_signal() {
+            DvSignal::Frame(frame) => frame,
+            DvSignal::NoSignal => return None,
+        };
         let image = pipeline.decoder.decode(&frame);
         Some(encode_jpeg(&image))
     }
