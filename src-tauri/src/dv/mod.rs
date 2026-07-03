@@ -13,12 +13,12 @@ pub mod synth;
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::mock_source::MockDvSource;
-    use super::synth;
+    use super::{synth, VideoStandard};
 
-    /// A mock source replaying a single solid-color synthetic frame.
+    /// A mock source replaying a single solid-color synthetic PAL frame.
     pub fn source_of(color: [u8; 3]) -> Box<MockDvSource> {
         Box::new(MockDvSource::from_bytes(
-            synth::encode_frame(color).as_bytes().to_vec(),
+            synth::encode_frame(VideoStandard::Pal, color).as_bytes().to_vec(),
         ))
     }
 
@@ -39,9 +39,93 @@ pub(crate) mod test_support {
     }
 }
 
-/// Bytes in one PAL DV frame (25 Mbps, 25 fps): 10 DIF sequences of 150 blocks
-/// of 80 bytes each. This is the unit `MockDvSource` slices a `.dv` clip into.
+/// Bytes in one PAL DV frame (25 Mbps, 25 fps): 12 DIF sequences of 150 blocks
+/// of 80 bytes each.
 pub const PAL_FRAME_BYTES: usize = 144_000;
+
+/// Bytes in one NTSC DV frame: 10 DIF sequences of 150 blocks of 80 bytes.
+pub const NTSC_FRAME_BYTES: usize = 120_000;
+
+/// The two DV video standards a source can emit. Each fixes the frame
+/// geometry, the byte size of a raw DV frame, and the frame rate the preview
+/// must pace at (PAL 25 fps, NTSC 30000/1001 fps).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoStandard {
+    Pal,
+    Ntsc,
+}
+
+impl VideoStandard {
+    pub fn frame_bytes(self) -> usize {
+        match self {
+            VideoStandard::Pal => PAL_FRAME_BYTES,
+            VideoStandard::Ntsc => NTSC_FRAME_BYTES,
+        }
+    }
+
+    pub fn width(self) -> usize {
+        720
+    }
+
+    pub fn height(self) -> usize {
+        match self {
+            VideoStandard::Pal => 576,
+            VideoStandard::Ntsc => 480,
+        }
+    }
+
+    pub fn dif_sequences(self) -> usize {
+        match self {
+            VideoStandard::Pal => 12,
+            VideoStandard::Ntsc => 10,
+        }
+    }
+
+    /// Time between frames at the standard's rate. NTSC's 30000/1001 fps does
+    /// not divide evenly into nanoseconds; the sub-nanosecond rounding error
+    /// is far below what deadline-anchored pacing can accumulate visibly.
+    pub fn frame_interval(self) -> std::time::Duration {
+        match self {
+            VideoStandard::Pal => std::time::Duration::from_millis(40),
+            VideoStandard::Ntsc => std::time::Duration::from_nanos(33_366_667),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoStandard::Pal => "PAL",
+            VideoStandard::Ntsc => "NTSC",
+        }
+    }
+
+    /// Classifies a raw DV frame by its byte length, the property that
+    /// distinguishes the standards on the wire (12 vs 10 DIF sequences).
+    pub fn of_frame(frame: &DvFrame) -> Option<VideoStandard> {
+        match frame.len() {
+            PAL_FRAME_BYTES => Some(VideoStandard::Pal),
+            NTSC_FRAME_BYTES => Some(VideoStandard::Ntsc),
+            _ => None,
+        }
+    }
+
+    /// Reads the DIF-sequence-flag out of a stream's first header block, as
+    /// real DV declares its standard: bit 7 of byte 3 is set for 625/50 (PAL)
+    /// and clear for 525/60 (NTSC). `None` when the stream is too short to
+    /// carry the flag.
+    pub fn from_dsf(stream: &[u8]) -> Option<VideoStandard> {
+        let flag = stream.get(DSF_BYTE_OFFSET)?;
+        if flag & DSF_PAL_BIT != 0 {
+            Some(VideoStandard::Pal)
+        } else {
+            Some(VideoStandard::Ntsc)
+        }
+    }
+}
+
+/// Byte of the DIF header block carrying the DIF-sequence-flag (DSF).
+pub const DSF_BYTE_OFFSET: usize = 3;
+/// Bit of the DSF byte that is set for 625/50 (PAL) streams.
+pub const DSF_PAL_BIT: u8 = 0x80;
 
 /// One DV-encoded video frame as raw DIF blocks, as emitted by a `DvSource`
 /// before decoding.
@@ -101,4 +185,71 @@ pub trait DvSourceCatalog: Send {
 /// the minimal one without changing the pipeline.
 pub trait DvDecoder {
     fn decode(&self, frame: &DvFrame) -> decoder::RgbImage;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn pal_standard_has_625_50_geometry_and_rate() {
+        let pal = VideoStandard::Pal;
+
+        assert_eq!(pal.width(), 720);
+        assert_eq!(pal.height(), 576);
+        assert_eq!(pal.frame_bytes(), 144_000);
+        assert_eq!(pal.dif_sequences(), 12);
+        assert_eq!(
+            pal.frame_interval() * 25,
+            Duration::from_secs(1),
+            "25 PAL frames must span exactly one second",
+        );
+    }
+
+    #[test]
+    fn ntsc_standard_has_525_60_geometry_and_rate() {
+        let ntsc = VideoStandard::Ntsc;
+
+        assert_eq!(ntsc.width(), 720);
+        assert_eq!(ntsc.height(), 480);
+        assert_eq!(ntsc.frame_bytes(), 120_000);
+        assert_eq!(ntsc.dif_sequences(), 10);
+        // 30000 frames at 30000/1001 fps take 1001 s; allow sub-millisecond
+        // rounding from expressing the interval in whole nanoseconds.
+        let elapsed = ntsc.frame_interval() * 30_000;
+        let ideal = Duration::from_secs(1001);
+        let error = elapsed.abs_diff(ideal);
+        assert!(
+            error < Duration::from_millis(1),
+            "NTSC interval drifts {error:?} over 1001s of frames",
+        );
+    }
+
+    #[test]
+    fn classifies_a_frame_by_its_byte_length() {
+        let pal = DvFrame::new(vec![0; PAL_FRAME_BYTES]);
+        let ntsc = DvFrame::new(vec![0; NTSC_FRAME_BYTES]);
+        let torn = DvFrame::new(vec![0; 1000]);
+
+        assert_eq!(VideoStandard::of_frame(&pal), Some(VideoStandard::Pal));
+        assert_eq!(VideoStandard::of_frame(&ntsc), Some(VideoStandard::Ntsc));
+        assert_eq!(VideoStandard::of_frame(&torn), None, "a torn frame is neither");
+    }
+
+    #[test]
+    fn reads_the_standard_from_the_dsf_flag() {
+        let mut header = [0u8; 80];
+        header[DSF_BYTE_OFFSET] = DSF_PAL_BIT;
+        assert_eq!(VideoStandard::from_dsf(&header), Some(VideoStandard::Pal));
+
+        header[DSF_BYTE_OFFSET] = 0;
+        assert_eq!(VideoStandard::from_dsf(&header), Some(VideoStandard::Ntsc));
+
+        assert_eq!(
+            VideoStandard::from_dsf(&[0u8; 2]),
+            None,
+            "a stream shorter than the flag byte declares nothing",
+        );
+    }
 }
