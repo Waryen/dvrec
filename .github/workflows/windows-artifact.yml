@@ -10,6 +10,11 @@ on:
         description: Branch (or ref) to build; defaults to the triggering ref
         required: false
         type: string
+      features:
+        description: Cargo features to compile in (comma-separated)
+        required: false
+        type: string
+        default: mock-source,firewire-source
 
 jobs:
   build:
@@ -49,12 +54,13 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      # mock-source only for now — the real Firewire source is unimplemented!(),
-      # so there is no non-mock artifact yet. --no-bundle skips NSIS/MSI
+      # Defaults to both adapters: the DirectShow Firewire source (issue #2
+      # spike) next to the mock fixture, so the same exe compares the real
+      # camcorder against a known-good source. --no-bundle skips NSIS/MSI
       # installers; we ship the raw exe. A compile error fails here (no
       # artifact) as a safety net; the branch's own ci.yml is the test gate.
-      - name: Build Windows app (mock source, no installers)
-        run: pnpm tauri build --features mock-source --no-bundle
+      - name: Build Windows app (no installers)
+        run: pnpm tauri build --features "${{ inputs.features || 'mock-source,firewire-source' }}" --no-bundle
 
       - name: Upload dvrec.exe
         uses: actions/upload-artifact@v4
