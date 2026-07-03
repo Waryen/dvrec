@@ -107,35 +107,12 @@ impl PreviewController {
 mod tests {
     use super::*;
     use crate::dv::decoder::MinimalDvDecoder;
-    use crate::dv::mock_source::MockDvSource;
-    use crate::dv::synth;
-
-    fn source_of(color: [u8; 3]) -> Box<MockDvSource> {
-        Box::new(MockDvSource::from_bytes(
-            synth::encode_frame(color).as_bytes().to_vec(),
-        ))
-    }
+    use crate::dv::test_support::{assert_close, source_of, top_left_pixel};
 
     fn controller() -> PreviewController {
         let controller = PreviewController::new(Box::new(MinimalDvDecoder));
         controller.set_source(source_of([1, 2, 3]));
         controller
-    }
-
-    /// Decodes a preview JPEG and returns its top-left pixel (JPEG is lossy,
-    /// so callers compare with tolerance).
-    fn top_left_pixel(jpeg: &[u8]) -> [u8; 3] {
-        let decoded = image::load_from_memory(jpeg).expect("valid JPEG").to_rgb8();
-        decoded.get_pixel(0, 0).0
-    }
-
-    fn assert_close(actual: [u8; 3], expected: [u8; 3]) {
-        for (a, e) in actual.iter().zip(expected.iter()) {
-            assert!(
-                a.abs_diff(*e) <= 12,
-                "pixel {actual:?} should be within JPEG tolerance of {expected:?}",
-            );
-        }
     }
 
     #[test]

@@ -5,7 +5,39 @@ pub mod decoder;
 pub mod mock_source;
 pub mod preview;
 pub mod provider;
+pub mod sources;
 pub mod synth;
+
+/// Helpers shared by the dv test modules: solid-color mock sources and
+/// pixel-level assertions on preview JPEGs.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::mock_source::MockDvSource;
+    use super::synth;
+
+    /// A mock source replaying a single solid-color synthetic frame.
+    pub fn source_of(color: [u8; 3]) -> Box<MockDvSource> {
+        Box::new(MockDvSource::from_bytes(
+            synth::encode_frame(color).as_bytes().to_vec(),
+        ))
+    }
+
+    /// Decodes a preview JPEG and returns its top-left pixel (JPEG is lossy,
+    /// so callers compare with tolerance).
+    pub fn top_left_pixel(jpeg: &[u8]) -> [u8; 3] {
+        let decoded = image::load_from_memory(jpeg).expect("valid JPEG").to_rgb8();
+        decoded.get_pixel(0, 0).0
+    }
+
+    pub fn assert_close(actual: [u8; 3], expected: [u8; 3]) {
+        for (a, e) in actual.iter().zip(expected.iter()) {
+            assert!(
+                a.abs_diff(*e) <= 12,
+                "pixel {actual:?} should be within JPEG tolerance of {expected:?}",
+            );
+        }
+    }
+}
 
 /// Bytes in one PAL DV frame (25 Mbps, 25 fps): 10 DIF sequences of 150 blocks
 /// of 80 bytes each. This is the unit `MockDvSource` slices a `.dv` clip into.
