@@ -27,8 +27,10 @@ pub fn encode_jpeg(image: &RgbImage) -> Vec<u8> {
 }
 
 /// The source → decode → JPEG stage a running preview pulls frames through.
+/// The source slot is empty until one is selected (issue #4) and can be
+/// swapped live, which is how the preview switches to a newly selected source.
 struct Pipeline {
-    source: Box<dyn DvSource + Send>,
+    source: Option<Box<dyn DvSource + Send>>,
     decoder: Box<dyn DvDecoder + Send>,
 }
 
@@ -43,10 +45,15 @@ pub struct PreviewController {
 }
 
 impl PreviewController {
-    pub fn new(source: Box<dyn DvSource + Send>, decoder: Box<dyn DvDecoder + Send>) -> Self {
+    /// Builds a controller with an empty source slot; frames only flow once a
+    /// source is selected via [`PreviewController::set_source`].
+    pub fn new(decoder: Box<dyn DvDecoder + Send>) -> Self {
         PreviewController {
             running: Arc::new(AtomicBool::new(false)),
-            pipeline: Arc::new(Mutex::new(Pipeline { source, decoder })),
+            pipeline: Arc::new(Mutex::new(Pipeline {
+                source: None,
+                decoder,
+            })),
         }
     }
 
@@ -62,30 +69,39 @@ impl PreviewController {
         self.running.load(Ordering::SeqCst)
     }
 
+    /// Swaps the selected source into the pipeline; a running preview switches
+    /// to it on the next frame.
+    pub fn set_source(&self, source: Box<dyn DvSource + Send>) {
+        let mut pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
+        pipeline.source = Some(source);
+    }
+
+    /// Empties the source slot (the active source disappeared) and stops the
+    /// preview so it doesn't sit frozen on a stale frame.
+    pub fn clear_source(&self) {
+        let mut pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
+        pipeline.source = None;
+        self.stop();
+    }
+
+    pub fn has_source(&self) -> bool {
+        let pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
+        pipeline.source.is_some()
+    }
+
     /// Pulls the next preview frame as JPEG bytes, or `None` when the preview
-    /// is stopped or the source is exhausted.
+    /// is stopped, no source is selected, or the source is exhausted.
     pub fn next_jpeg(&self) -> Option<Vec<u8>> {
         if !self.is_running() {
             return None;
         }
         let mut pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
-        let frame = pipeline.source.next_frame()?;
+        let frame = pipeline.source.as_mut()?.next_frame()?;
         let image = pipeline.decoder.decode(&frame);
         Some(encode_jpeg(&image))
     }
 }
 
-/// Builds a preview controller over the bundled mock source (mock-source build).
-#[cfg(feature = "mock-source")]
-pub fn mock_controller() -> PreviewController {
-    use super::decoder::MinimalDvDecoder;
-    use super::provider::DvSourceProvider;
-    use super::DvSourceCatalog;
-    let source = DvSourceProvider
-        .open(&DvSourceProvider.scan()[0].id)
-        .expect("the mock build always bundles one source");
-    PreviewController::new(source, Box::new(MinimalDvDecoder))
-}
 
 #[cfg(test)]
 mod tests {
@@ -94,12 +110,76 @@ mod tests {
     use crate::dv::mock_source::MockDvSource;
     use crate::dv::synth;
 
+    fn source_of(color: [u8; 3]) -> Box<MockDvSource> {
+        Box::new(MockDvSource::from_bytes(
+            synth::encode_frame(color).as_bytes().to_vec(),
+        ))
+    }
+
     fn controller() -> PreviewController {
-        let clip = synth::encode_frame([1, 2, 3]).as_bytes().to_vec();
-        PreviewController::new(
-            Box::new(MockDvSource::from_bytes(clip)),
-            Box::new(MinimalDvDecoder),
-        )
+        let controller = PreviewController::new(Box::new(MinimalDvDecoder));
+        controller.set_source(source_of([1, 2, 3]));
+        controller
+    }
+
+    /// Decodes a preview JPEG and returns its top-left pixel (JPEG is lossy,
+    /// so callers compare with tolerance).
+    fn top_left_pixel(jpeg: &[u8]) -> [u8; 3] {
+        let decoded = image::load_from_memory(jpeg).expect("valid JPEG").to_rgb8();
+        decoded.get_pixel(0, 0).0
+    }
+
+    fn assert_close(actual: [u8; 3], expected: [u8; 3]) {
+        for (a, e) in actual.iter().zip(expected.iter()) {
+            assert!(
+                a.abs_diff(*e) <= 12,
+                "pixel {actual:?} should be within JPEG tolerance of {expected:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn produces_nothing_without_a_source() {
+        let controller = PreviewController::new(Box::new(MinimalDvDecoder));
+
+        assert!(!controller.has_source());
+        controller.start();
+        assert!(
+            controller.next_jpeg().is_none(),
+            "a preview with no source has nothing to stream",
+        );
+    }
+
+    #[test]
+    fn switches_the_stream_when_the_source_is_swapped() {
+        let controller = PreviewController::new(Box::new(MinimalDvDecoder));
+        controller.set_source(source_of([200, 40, 40]));
+        controller.start();
+
+        let before = controller.next_jpeg().expect("frame from the first source");
+        assert_close(top_left_pixel(&before), [200, 40, 40]);
+
+        // Selecting another source swaps it in without restarting the preview.
+        controller.set_source(source_of([40, 200, 40]));
+
+        let after = controller.next_jpeg().expect("frame from the new source");
+        assert_close(top_left_pixel(&after), [40, 200, 40]);
+    }
+
+    #[test]
+    fn clearing_the_source_stops_the_preview() {
+        let controller = controller();
+        controller.start();
+        controller.next_jpeg().expect("frame while a source is set");
+
+        controller.clear_source();
+
+        assert!(!controller.has_source());
+        assert!(
+            !controller.is_running(),
+            "losing the source must stop the preview, not freeze it",
+        );
+        assert!(controller.next_jpeg().is_none());
     }
 
     #[test]

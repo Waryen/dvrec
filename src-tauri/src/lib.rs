@@ -79,7 +79,15 @@ pub fn run() {
     // A DV source (and thus preview) is only available in a mock-source build
     // until the real Firewire adapter lands (#2 remainder).
     #[cfg(feature = "mock-source")]
-    let controller = Some(dv::preview::mock_controller());
+    let controller = {
+        use dv::{provider::DvSourceProvider, DvSourceCatalog};
+        let controller = PreviewController::new(Box::new(dv::decoder::MinimalDvDecoder));
+        let source = DvSourceProvider
+            .open(&DvSourceProvider.scan()[0].id)
+            .expect("the mock build always bundles one source");
+        controller.set_source(source);
+        Some(controller)
+    };
     #[cfg(not(feature = "mock-source"))]
     let controller: Option<PreviewController> = None;
 
