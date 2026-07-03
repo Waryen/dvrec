@@ -80,7 +80,11 @@ impl PreviewController {
 pub fn mock_controller() -> PreviewController {
     use super::decoder::MinimalDvDecoder;
     use super::provider::DvSourceProvider;
-    PreviewController::new(DvSourceProvider::connect(), Box::new(MinimalDvDecoder))
+    use super::DvSourceCatalog;
+    let source = DvSourceProvider
+        .open(&DvSourceProvider.scan()[0].id)
+        .expect("the mock build always bundles one source");
+    PreviewController::new(source, Box::new(MinimalDvDecoder))
 }
 
 #[cfg(test)]

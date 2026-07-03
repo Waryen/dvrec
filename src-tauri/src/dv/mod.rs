@@ -41,6 +41,29 @@ pub trait DvSource {
     fn next_frame(&mut self) -> Option<DvFrame>;
 }
 
+/// Identity of an enumerable DV source, as shown in the UI's source list.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct DvSourceInfo {
+    /// Stable handle used to open/select the source.
+    pub id: String,
+    /// Primary label (e.g. the device name).
+    pub name: String,
+    /// Secondary label (e.g. bus / adapter kind).
+    pub detail: String,
+}
+
+/// The enumeration side of the port (ADR-0002): lists the DV sources currently
+/// available and opens one by id. Enumeration precedes having a source, so it
+/// lives in a factory rather than on [`DvSource`] itself.
+pub trait DvSourceCatalog: Send {
+    /// Enumerates the DV sources available right now.
+    fn scan(&self) -> Vec<DvSourceInfo>;
+
+    /// Opens the source with the given id, or `None` when it is not
+    /// (or no longer) available.
+    fn open(&self, id: &str) -> Option<Box<dyn DvSource + Send>>;
+}
+
 /// Turns a raw [`DvFrame`] into displayable pixels. Decoding is a stage *above*
 /// the [`DvSource`] port (ADR-0002); this seam lets a full DV decoder replace
 /// the minimal one without changing the pipeline.
