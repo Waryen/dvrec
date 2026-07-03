@@ -47,10 +47,7 @@ fn select_dv_source(
 /// until `stop_preview` (or the channel closes). Frames cross as compact JPEGs,
 /// not raw pixels (ADR-0005).
 #[tauri::command]
-fn start_preview(
-    on_frame: Channel,
-    state: tauri::State<'_, PreviewState>,
-) -> Result<(), String> {
+fn start_preview(on_frame: Channel, state: tauri::State<'_, PreviewState>) -> Result<(), String> {
     let controller = state.controller.clone();
     if !controller.has_source() {
         return Err("no DV source selected — scan for sources and select one".into());
@@ -65,11 +62,15 @@ fn start_preview(
         while let Some(jpeg) = controller.next_jpeg() {
             if on_frame.send(InvokeResponseBody::Raw(jpeg)).is_err() {
                 // The webview went away; stop producing.
-                controller.stop();
                 break;
             }
             thread::sleep(FRAME_INTERVAL);
         }
+        // Every exit — webview teardown or an exhausted source (e.g. the
+        // firewire adapter's no-signal timeout) — must flip the flag, or the
+        // preview stays "running" with no producer thread and Start can never
+        // respawn it.
+        controller.stop();
     });
     Ok(())
 }
@@ -106,7 +107,8 @@ pub fn run() {
     // Detect sources once at startup so the UI opens with the catalog's truth;
     // what the catalog contains is the build's concern (mock fixture with
     // `--features mock-source`, nothing until the real adapter lands).
-    let mut registry = SourceRegistry::new(Box::new(dv::provider::DvSourceProvider), controller.clone());
+    let mut registry =
+        SourceRegistry::new(Box::new(dv::provider::DvSourceProvider), controller.clone());
     registry.scan();
 
     tauri::Builder::default()

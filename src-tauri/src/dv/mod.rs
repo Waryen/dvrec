@@ -2,6 +2,8 @@
 //! (decode, preview transport). See `docs/adr/0002-*` and `docs/adr/0003-*`.
 
 pub mod decoder;
+#[cfg(all(target_os = "windows", feature = "firewire-source"))]
+pub mod firewire;
 pub mod mock_source;
 pub mod preview;
 pub mod provider;
