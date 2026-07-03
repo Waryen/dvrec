@@ -102,7 +102,6 @@ impl PreviewController {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,7 +192,6 @@ mod tests {
             "preview must resume after a stop/start (UI restart)",
         );
     }
-
 
     #[test]
     fn encodes_an_rgb_image_as_a_decodable_jpeg() {
