@@ -1,0 +1,388 @@
+//! Real Firewire (IEEE 1394) DV capture through a native DirectShow graph
+//! (ADR-0001), compiled in by `--features firewire-source`. This is the issue
+//! #2 spike adapter: deliberately crude, end-to-end — enumerate the AV/C
+//! camcorder that `msdv.sys` exposes, run a capture graph, and hand live
+//! frames to the preview pipeline.
+//!
+//! ## Graph
+//!
+//! The camcorder appears as a video-input capture filter whose output pin
+//! emits interleaved DV25. `RenderStream`'s intelligent connect grows that
+//! into
+//!
+//! ```text
+//! DV device ─▶ DV Splitter ─▶ DV Video Decoder ─▶ SampleGrabber(RGB24) ─▶ Null Renderer
+//! ```
+//!
+//! so Windows' own DV codec (qdv.dll) does the decode in-graph. The grabber
+//! buffers the most recent decoded frame and [`FirewireDvSource::next_frame`]
+//! polls it at the preview's pace. Because decode happens in-graph, frames
+//! leave this adapter *pre-decoded*, wrapped in the
+//! [`super::decoder::PREDECODED_MAGIC`] envelope — a documented spike detour
+//! from ADR-0002's raw-DV emission, retired once a real in-Rust DV decoder
+//! lands (raw DV is still required later for recording and cassette
+//! metadata).
+//!
+//! ## Threading
+//!
+//! Every entry point begins by joining the multithreaded COM apartment
+//! (`CoInitializeEx(COINIT_MULTITHREADED)`), because Tauri calls commands and
+//! the preview loop from different threads. The apartment is intentionally
+//! never left — it must outlive the graph, which lives as long as the app.
+
+// The hand-declared SampleGrabber vtable mirrors qedit.h's PascalCase names.
+#![allow(non_snake_case)]
+
+use std::ffi::c_void;
+use std::time::{Duration, Instant};
+
+use windows::core::{
+    interface, IUnknown, IUnknown_Vtbl, Interface, BSTR, GUID, HRESULT, PCWSTR, VARIANT,
+};
+use windows::Win32::Foundation::BOOL;
+use windows::Win32::Media::DirectShow::{
+    IBaseFilter, ICaptureGraphBuilder2, ICreateDevEnum, IGraphBuilder, IMediaControl,
+};
+use windows::Win32::Media::MediaFoundation::{AM_MEDIA_TYPE, VIDEOINFOHEADER};
+use windows::Win32::System::Com::StructuredStorage::IPropertyBag;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, IEnumMoniker, IMoniker, CLSCTX_INPROC_SERVER,
+    COINIT_MULTITHREADED,
+};
+
+use super::decoder::{encode_predecoded, RgbImage};
+use super::{DvFrame, DvSource, DvSourceInfo};
+
+// Well-known DirectShow CLSIDs. Declared locally because the SampleGrabber /
+// Null Renderer pair lives in qedit.dll, which the Windows SDK metadata (and
+// therefore windows-rs) no longer describes; the rest are declared alongside
+// for symmetry.
+const CLSID_FILTER_GRAPH: GUID = GUID::from_u128(0xe436ebb3_524f_11ce_9f53_0020af0ba770);
+const CLSID_CAPTURE_GRAPH_BUILDER2: GUID = GUID::from_u128(0xbf87b6e1_8c27_11d0_b3f0_00aa003761c5);
+const CLSID_SYSTEM_DEVICE_ENUM: GUID = GUID::from_u128(0x62be5d10_60eb_11d0_bd3b_00a0c911ce86);
+const CLSID_VIDEO_INPUT_DEVICE_CATEGORY: GUID =
+    GUID::from_u128(0x860bb310_5d01_11d0_bd3b_00a0c911ce86);
+const CLSID_SAMPLE_GRABBER: GUID = GUID::from_u128(0xc1f400a0_3f08_11d3_9f0b_006008039e37);
+const CLSID_NULL_RENDERER: GUID = GUID::from_u128(0xc1f400a4_3f08_11d3_9f0b_006008039e37);
+
+const MEDIATYPE_VIDEO: GUID = GUID::from_u128(0x73646976_0000_0010_8000_00aa00389b71);
+const MEDIASUBTYPE_RGB24: GUID = GUID::from_u128(0xe436eb7d_524f_11ce_9f53_0020af0ba770);
+const FORMAT_VIDEOINFO: GUID = GUID::from_u128(0x05589f80_c356_11ce_bf01_00aa0055595a);
+
+/// `msdv.sys` publishes the camcorder under the AV/C bus enumerator, so its
+/// device path starts with this prefix — the discriminator that separates DV
+/// decks from webcams inside the same "video input" category.
+const AVC_DEVICE_PATH_PREFIX: &str = r"\\?\avc#";
+
+/// How long `next_frame` waits for the graph to deliver a (first) frame
+/// before reporting the stream exhausted. Generous because `msdv.sys` takes a
+/// moment to lock onto the tape signal after the graph starts.
+const FRAME_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Poll interval while waiting on the grabber's buffer (one PAL frame period).
+const FRAME_POLL_INTERVAL: Duration = Duration::from_millis(40);
+
+/// The classic qedit.dll SampleGrabber interface, declared by hand for the
+/// same metadata reason as its CLSID above. Vtable order follows qedit.h
+/// (hence the module-level lint allowance for its PascalCase names); only the
+/// buffered-sample subset is exercised.
+#[interface("6B652FFF-11FE-4FCE-92AD-0266B5D7C78F")]
+unsafe trait ISampleGrabber: IUnknown {
+    unsafe fn SetOneShot(&self, one_shot: BOOL) -> HRESULT;
+    unsafe fn SetMediaType(&self, media_type: *const AM_MEDIA_TYPE) -> HRESULT;
+    unsafe fn GetConnectedMediaType(&self, media_type: *mut AM_MEDIA_TYPE) -> HRESULT;
+    unsafe fn SetBufferSamples(&self, buffer_them: BOOL) -> HRESULT;
+    unsafe fn GetCurrentBuffer(&self, buffer_size: *mut i32, buffer: *mut c_void) -> HRESULT;
+    unsafe fn GetCurrentSample(&self, sample: *mut *mut c_void) -> HRESULT;
+    unsafe fn SetCallback(&self, callback: *mut c_void, which_method: i32) -> HRESULT;
+}
+
+/// Joins the process-wide multithreaded COM apartment; safe to call on any
+/// thread, any number of times. `RPC_E_CHANGED_MODE` (the thread is already
+/// STA, e.g. Tauri's main thread) is tolerated — STA threads can still use
+/// MTA-created COM objects here because DirectShow's core objects aggregate
+/// the free-threaded marshaler.
+fn join_mta() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+}
+
+/// Reads a named BSTR property (e.g. `FriendlyName`, `DevicePath`) from a
+/// device moniker's property bag.
+fn read_bag_string(bag: &IPropertyBag, property: &str) -> Option<String> {
+    let name: Vec<u16> = property.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut value = VARIANT::default();
+    unsafe {
+        bag.Read(PCWSTR(name.as_ptr()), &mut value, None).ok()?;
+    }
+    BSTR::try_from(&value).ok().map(|text| text.to_string())
+}
+
+/// Yields every moniker in the system's video-input device category (which is
+/// where `msdv.sys` registers DV camcorders), with its property bag.
+fn video_input_monikers() -> Vec<(IMoniker, IPropertyBag)> {
+    let mut found = Vec::new();
+    unsafe {
+        let dev_enum: ICreateDevEnum =
+            match CoCreateInstance(&CLSID_SYSTEM_DEVICE_ENUM, None, CLSCTX_INPROC_SERVER) {
+                Ok(instance) => instance,
+                Err(error) => {
+                    eprintln!("firewire: device enumerator unavailable: {error}");
+                    return found;
+                }
+            };
+        let mut enumerator: Option<IEnumMoniker> = None;
+        // S_FALSE (empty category) leaves the enumerator as None.
+        if dev_enum
+            .CreateClassEnumerator(&CLSID_VIDEO_INPUT_DEVICE_CATEGORY, &mut enumerator, 0)
+            .is_err()
+        {
+            return found;
+        }
+        let Some(enumerator) = enumerator else {
+            return found;
+        };
+        loop {
+            let mut monikers = [None];
+            if enumerator.Next(&mut monikers, None) != windows::Win32::Foundation::S_OK {
+                break;
+            }
+            let Some(moniker) = monikers[0].take() else {
+                break;
+            };
+            if let Ok(bag) = moniker.BindToStorage::<_, _, IPropertyBag>(None, None) {
+                found.push((moniker, bag));
+            }
+        }
+    }
+    found
+}
+
+/// Enumerates connected DV devices: video-input devices living on the AV/C
+/// bus. The device path doubles as the source id, so `open` can re-find the
+/// exact device.
+pub fn enumerate() -> Vec<DvSourceInfo> {
+    join_mta();
+    video_input_monikers()
+        .into_iter()
+        .filter_map(|(_, bag)| {
+            let path = read_bag_string(&bag, "DevicePath")?;
+            if !path
+                .to_ascii_lowercase()
+                .starts_with(AVC_DEVICE_PATH_PREFIX)
+            {
+                return None;
+            }
+            Some(DvSourceInfo {
+                name: read_bag_string(&bag, "FriendlyName")
+                    .unwrap_or_else(|| "DV device".to_string()),
+                detail: "Firewire (AV/C) DV device".to_string(),
+                id: path,
+            })
+        })
+        .collect()
+}
+
+/// A running DirectShow capture graph over one DV device. Holding the COM
+/// pointers keeps the graph alive; drop stops it.
+pub struct FirewireDvSource {
+    // Kept for graph lifetime even though only `control` and `grabber` are
+    // called after construction.
+    _graph: IGraphBuilder,
+    control: IMediaControl,
+    grabber: ISampleGrabber,
+    width: usize,
+    height: usize,
+    /// DIB rows are bottom-up when the connected format's `biHeight` > 0.
+    bottom_up: bool,
+}
+
+// The COM pointers are created in the multithreaded apartment (`join_mta`),
+// whose objects may be called from any thread, and the pipeline additionally
+// serializes all access behind the `PreviewController` mutex. windows-rs
+// leaves interfaces `!Send` because it cannot know the apartment; here it is
+// pinned by construction.
+unsafe impl Send for FirewireDvSource {}
+
+impl FirewireDvSource {
+    /// Opens the device with the given id (its device path) and starts the
+    /// capture graph. `None` (with the cause on stderr — spike-grade
+    /// diagnostics) when the device is gone or the graph won't build, which
+    /// the registry surfaces as "source not detected".
+    pub fn open(id: &str) -> Option<FirewireDvSource> {
+        join_mta();
+        match Self::build_graph(id) {
+            Ok(source) => Some(source),
+            Err(error) => {
+                eprintln!("firewire: opening {id} failed: {error}");
+                None
+            }
+        }
+    }
+
+    fn build_graph(id: &str) -> windows::core::Result<FirewireDvSource> {
+        unsafe {
+            let device = Self::bind_device(id)?;
+
+            let graph: IGraphBuilder =
+                CoCreateInstance(&CLSID_FILTER_GRAPH, None, CLSCTX_INPROC_SERVER)?;
+            let builder: ICaptureGraphBuilder2 =
+                CoCreateInstance(&CLSID_CAPTURE_GRAPH_BUILDER2, None, CLSCTX_INPROC_SERVER)?;
+            builder.SetFiltergraph(&graph)?;
+
+            graph.AddFilter(&device, windows::core::w!("DV device"))?;
+
+            let grabber_filter: IBaseFilter =
+                CoCreateInstance(&CLSID_SAMPLE_GRABBER, None, CLSCTX_INPROC_SERVER)?;
+            graph.AddFilter(&grabber_filter, windows::core::w!("Sample grabber"))?;
+            let grabber: ISampleGrabber = grabber_filter.cast()?;
+
+            // Demanding RGB24 video here is what makes intelligent connect
+            // pull the DV Splitter + DV Video Decoder into the graph.
+            let mut wanted = AM_MEDIA_TYPE::default();
+            wanted.majortype = MEDIATYPE_VIDEO;
+            wanted.subtype = MEDIASUBTYPE_RGB24;
+            grabber.SetMediaType(&wanted).ok()?;
+            grabber.SetOneShot(BOOL(0)).ok()?;
+            grabber.SetBufferSamples(BOOL(1)).ok()?;
+
+            let null_renderer: IBaseFilter =
+                CoCreateInstance(&CLSID_NULL_RENDERER, None, CLSCTX_INPROC_SERVER)?;
+            graph.AddFilter(&null_renderer, windows::core::w!("Null renderer"))?;
+
+            builder.RenderStream(
+                None,
+                &MEDIATYPE_VIDEO,
+                &device,
+                &grabber_filter,
+                &null_renderer,
+            )?;
+
+            let (width, height, bottom_up) = Self::connected_geometry(&grabber)?;
+
+            let control: IMediaControl = graph.cast()?;
+            control.Run()?;
+
+            Ok(FirewireDvSource {
+                _graph: graph,
+                control,
+                grabber,
+                width,
+                height,
+                bottom_up,
+            })
+        }
+    }
+
+    /// Re-finds the enumerated device by its device path and binds its
+    /// DirectShow capture filter.
+    unsafe fn bind_device(id: &str) -> windows::core::Result<IBaseFilter> {
+        for (moniker, bag) in video_input_monikers() {
+            if read_bag_string(&bag, "DevicePath").as_deref() != Some(id) {
+                continue;
+            }
+            return moniker.BindToObject::<_, _, IBaseFilter>(None, None);
+        }
+        Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            "DV device no longer enumerable",
+        ))
+    }
+
+    /// Reads the frame geometry off the grabber's connected media type.
+    unsafe fn connected_geometry(
+        grabber: &ISampleGrabber,
+    ) -> windows::core::Result<(usize, usize, bool)> {
+        let mut media_type = AM_MEDIA_TYPE::default();
+        grabber.GetConnectedMediaType(&mut media_type).ok()?;
+        let geometry = if media_type.formattype == FORMAT_VIDEOINFO
+            && media_type.cbFormat as usize >= std::mem::size_of::<VIDEOINFOHEADER>()
+            && !media_type.pbFormat.is_null()
+        {
+            let header = &*(media_type.pbFormat as *const VIDEOINFOHEADER);
+            Ok((
+                header.bmiHeader.biWidth as usize,
+                header.bmiHeader.biHeight.unsigned_abs() as usize,
+                header.bmiHeader.biHeight > 0,
+            ))
+        } else {
+            Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "grabber connected with a non-VIDEOINFOHEADER format",
+            ))
+        };
+        if !media_type.pbFormat.is_null() {
+            CoTaskMemFree(Some(media_type.pbFormat as *const c_void));
+        }
+        geometry
+    }
+
+    /// Converts the grabber's bottom-up BGR DIB into the pipeline's top-down
+    /// RGB, then wraps it in the pre-decoded envelope.
+    fn to_frame(&self, dib: &[u8]) -> DvFrame {
+        let row_bytes = self.width * 3;
+        let mut pixels = vec![0u8; row_bytes * self.height];
+        for row in 0..self.height {
+            let source_row = if self.bottom_up {
+                self.height - 1 - row
+            } else {
+                row
+            };
+            let source = &dib[source_row * row_bytes..][..row_bytes];
+            let target = &mut pixels[row * row_bytes..][..row_bytes];
+            for (bgr, rgb) in source.chunks_exact(3).zip(target.chunks_exact_mut(3)) {
+                rgb[0] = bgr[2];
+                rgb[1] = bgr[1];
+                rgb[2] = bgr[0];
+            }
+        }
+        encode_predecoded(&RgbImage {
+            width: self.width,
+            height: self.height,
+            pixels,
+        })
+    }
+}
+
+impl DvSource for FirewireDvSource {
+    /// Polls the grabber's latest decoded frame, waiting out the tape-lock
+    /// delay after start. `None` once no frame arrives within
+    /// [`FRAME_WAIT_TIMEOUT`] (no signal), which stops the preview cleanly.
+    fn next_frame(&mut self) -> Option<DvFrame> {
+        join_mta();
+        let expected = self.width * self.height * 3;
+        let deadline = Instant::now() + FRAME_WAIT_TIMEOUT;
+        loop {
+            let mut size: i32 = 0;
+            let probed = unsafe {
+                self.grabber
+                    .GetCurrentBuffer(&mut size, std::ptr::null_mut())
+            };
+            if probed.is_ok() && size as usize >= expected {
+                let mut dib = vec![0u8; size as usize];
+                unsafe {
+                    self.grabber
+                        .GetCurrentBuffer(&mut size, dib.as_mut_ptr() as *mut c_void)
+                        .ok()
+                        .ok()?;
+                }
+                return Some(self.to_frame(&dib[..expected]));
+            }
+            // VFW_E_WRONG_STATE until the first sample lands; keep waiting.
+            if Instant::now() >= deadline {
+                eprintln!("firewire: no frame within {FRAME_WAIT_TIMEOUT:?} — no signal?");
+                return None;
+            }
+            std::thread::sleep(FRAME_POLL_INTERVAL);
+        }
+    }
+}
+
+impl Drop for FirewireDvSource {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.control.Stop();
+        }
+    }
+}
