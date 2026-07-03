@@ -47,10 +47,7 @@ fn select_dv_source(
 /// until `stop_preview` (or the channel closes). Frames cross as compact JPEGs,
 /// not raw pixels (ADR-0005).
 #[tauri::command]
-fn start_preview(
-    on_frame: Channel,
-    state: tauri::State<'_, PreviewState>,
-) -> Result<(), String> {
+fn start_preview(on_frame: Channel, state: tauri::State<'_, PreviewState>) -> Result<(), String> {
     let controller = state.controller.clone();
     if !controller.has_source() {
         return Err("no DV source selected — scan for sources and select one".into());
@@ -106,7 +103,8 @@ pub fn run() {
     // Detect sources once at startup so the UI opens with the catalog's truth;
     // what the catalog contains is the build's concern (mock fixture with
     // `--features mock-source`, nothing until the real adapter lands).
-    let mut registry = SourceRegistry::new(Box::new(dv::provider::DvSourceProvider), controller.clone());
+    let mut registry =
+        SourceRegistry::new(Box::new(dv::provider::DvSourceProvider), controller.clone());
     registry.scan();
 
     tauri::Builder::default()

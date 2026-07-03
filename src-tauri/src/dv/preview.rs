@@ -199,7 +199,11 @@ mod tests {
 
         let jpeg = encode_jpeg(&frame);
 
-        assert_eq!(&jpeg[0..2], &[0xFF, 0xD8], "JPEG must start with an SOI marker");
+        assert_eq!(
+            &jpeg[0..2],
+            &[0xFF, 0xD8],
+            "JPEG must start with an SOI marker"
+        );
         assert_eq!(
             &jpeg[jpeg.len() - 2..],
             &[0xFF, 0xD9],
@@ -207,7 +211,9 @@ mod tests {
         );
         // Round-trip through an independent decoder to confirm it is real JPEG
         // of the right size.
-        let decoded = image::load_from_memory(&jpeg).expect("valid JPEG").to_rgb8();
+        let decoded = image::load_from_memory(&jpeg)
+            .expect("valid JPEG")
+            .to_rgb8();
         assert_eq!(decoded.dimensions(), (16, 16));
     }
 }
