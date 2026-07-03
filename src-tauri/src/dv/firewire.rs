@@ -51,7 +51,11 @@ use windows::Win32::Foundation::BOOL;
 use windows::Win32::Media::DirectShow::{
     IBaseFilter, ICaptureGraphBuilder2, ICreateDevEnum, IGraphBuilder, IMediaControl,
 };
-use windows::Win32::Media::MediaFoundation::{AM_MEDIA_TYPE, VIDEOINFOHEADER};
+use windows::Win32::Media::MediaFoundation::{
+    CLSID_CaptureGraphBuilder2, CLSID_FilterGraph, CLSID_SystemDeviceEnum,
+    CLSID_VideoInputDeviceCategory, FORMAT_VideoInfo, MEDIATYPE_Video, AM_MEDIA_TYPE,
+    MEDIASUBTYPE_RGB24, VIDEOINFOHEADER,
+};
 use windows::Win32::System::Com::StructuredStorage::IPropertyBag;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, IEnumMoniker, IMoniker, CLSCTX_INPROC_SERVER,
@@ -61,21 +65,13 @@ use windows::Win32::System::Com::{
 use super::decoder::{encode_predecoded, RgbImage};
 use super::{DvFrame, DvSource, DvSourceInfo};
 
-// Well-known DirectShow CLSIDs. Declared locally because the SampleGrabber /
-// Null Renderer pair lives in qedit.dll, which the Windows SDK metadata (and
-// therefore windows-rs) no longer describes; the rest are declared alongside
-// for symmetry.
-const CLSID_FILTER_GRAPH: GUID = GUID::from_u128(0xe436ebb3_524f_11ce_9f53_0020af0ba770);
-const CLSID_CAPTURE_GRAPH_BUILDER2: GUID = GUID::from_u128(0xbf87b6e1_8c27_11d0_b3f0_00aa003761c5);
-const CLSID_SYSTEM_DEVICE_ENUM: GUID = GUID::from_u128(0x62be5d10_60eb_11d0_bd3b_00a0c911ce86);
-const CLSID_VIDEO_INPUT_DEVICE_CATEGORY: GUID =
-    GUID::from_u128(0x860bb310_5d01_11d0_bd3b_00a0c911ce86);
+// The SampleGrabber / Null Renderer pair lives in qedit.dll, which the
+// Windows SDK metadata (and therefore windows-rs) does not describe, so their
+// CLSIDs are declared by hand. Every other CLSID/GUID comes from
+// `Win32::Media::MediaFoundation` (imported above) — do not re-type GUIDs
+// that the crate already exports.
 const CLSID_SAMPLE_GRABBER: GUID = GUID::from_u128(0xc1f400a0_3f08_11d3_9f0b_006008039e37);
 const CLSID_NULL_RENDERER: GUID = GUID::from_u128(0xc1f400a4_3f08_11d3_9f0b_006008039e37);
-
-const MEDIATYPE_VIDEO: GUID = GUID::from_u128(0x73646976_0000_0010_8000_00aa00389b71);
-const MEDIASUBTYPE_RGB24: GUID = GUID::from_u128(0xe436eb7d_524f_11ce_9f53_0020af0ba770);
-const FORMAT_VIDEOINFO: GUID = GUID::from_u128(0x05589f80_c356_11ce_bf01_00aa0055595a);
 
 /// `msdv.sys` publishes the camcorder under the AV/C bus enumerator, so its
 /// device path starts with this prefix — the discriminator that separates DV
@@ -235,7 +231,7 @@ fn video_input_monikers() -> Vec<(IMoniker, IPropertyBag)> {
     let mut found = Vec::new();
     unsafe {
         let dev_enum: ICreateDevEnum =
-            match CoCreateInstance(&CLSID_SYSTEM_DEVICE_ENUM, None, CLSCTX_INPROC_SERVER) {
+            match CoCreateInstance(&CLSID_SystemDeviceEnum, None, CLSCTX_INPROC_SERVER) {
                 Ok(instance) => instance,
                 Err(error) => {
                     eprintln!("firewire: device enumerator unavailable: {error}");
@@ -245,7 +241,7 @@ fn video_input_monikers() -> Vec<(IMoniker, IPropertyBag)> {
         let mut enumerator: Option<IEnumMoniker> = None;
         // S_FALSE (empty category) leaves the enumerator as None.
         if dev_enum
-            .CreateClassEnumerator(&CLSID_VIDEO_INPUT_DEVICE_CATEGORY, &mut enumerator, 0)
+            .CreateClassEnumerator(&CLSID_VideoInputDeviceCategory, &mut enumerator, 0)
             .is_err()
         {
             return found;
@@ -312,9 +308,9 @@ impl GraphSource {
             let device = Self::bind_device(id)?;
 
             let graph: IGraphBuilder =
-                CoCreateInstance(&CLSID_FILTER_GRAPH, None, CLSCTX_INPROC_SERVER)?;
+                CoCreateInstance(&CLSID_FilterGraph, None, CLSCTX_INPROC_SERVER)?;
             let builder: ICaptureGraphBuilder2 =
-                CoCreateInstance(&CLSID_CAPTURE_GRAPH_BUILDER2, None, CLSCTX_INPROC_SERVER)?;
+                CoCreateInstance(&CLSID_CaptureGraphBuilder2, None, CLSCTX_INPROC_SERVER)?;
             builder.SetFiltergraph(&graph)?;
 
             graph.AddFilter(&device, windows::core::w!("DV device"))?;
@@ -327,7 +323,7 @@ impl GraphSource {
             // Demanding RGB24 video here is what makes intelligent connect
             // pull the DV Splitter + DV Video Decoder into the graph.
             let mut wanted = AM_MEDIA_TYPE::default();
-            wanted.majortype = MEDIATYPE_VIDEO;
+            wanted.majortype = MEDIATYPE_Video;
             wanted.subtype = MEDIASUBTYPE_RGB24;
             grabber.SetMediaType(&wanted).ok()?;
             grabber.SetOneShot(BOOL(0)).ok()?;
@@ -339,7 +335,7 @@ impl GraphSource {
 
             builder.RenderStream(
                 None,
-                &MEDIATYPE_VIDEO,
+                &MEDIATYPE_Video,
                 &device,
                 &grabber_filter,
                 &null_renderer,
@@ -382,16 +378,23 @@ impl GraphSource {
     ) -> windows::core::Result<(usize, usize, bool)> {
         let mut media_type = AM_MEDIA_TYPE::default();
         grabber.GetConnectedMediaType(&mut media_type).ok()?;
-        let geometry = if media_type.formattype == FORMAT_VIDEOINFO
+        let geometry = if media_type.formattype == FORMAT_VideoInfo
             && media_type.cbFormat as usize >= std::mem::size_of::<VIDEOINFOHEADER>()
             && !media_type.pbFormat.is_null()
         {
             let header = &*(media_type.pbFormat as *const VIDEOINFOHEADER);
-            Ok((
-                header.bmiHeader.biWidth as usize,
-                header.bmiHeader.biHeight.unsigned_abs() as usize,
-                header.bmiHeader.biHeight > 0,
-            ))
+            let width = header.bmiHeader.biWidth;
+            let height = header.bmiHeader.biHeight;
+            // A zero dimension would flow into a 0×0 frame the JPEG encoder
+            // rejects, panicking the preview thread — refuse it here instead.
+            if width <= 0 || height == 0 {
+                Err(windows::core::Error::new(
+                    windows::Win32::Foundation::E_FAIL,
+                    "grabber connected with a degenerate frame geometry",
+                ))
+            } else {
+                Ok((width as usize, height.unsigned_abs() as usize, height > 0))
+            }
         } else {
             Err(windows::core::Error::new(
                 windows::Win32::Foundation::E_FAIL,
@@ -418,13 +421,15 @@ impl GraphSource {
             };
             if probed.is_ok() && size as usize >= expected {
                 let mut dib = vec![0u8; size as usize];
-                unsafe {
+                let filled = unsafe {
                     self.grabber
                         .GetCurrentBuffer(&mut size, dib.as_mut_ptr() as *mut c_void)
-                        .ok()
-                        .ok()?;
+                };
+                if filled.is_ok() {
+                    return Some(self.to_frame(&dib[..expected]));
                 }
-                return Some(self.to_frame(&dib[..expected]));
+                // A transient fill failure retries like a probe failure —
+                // returning None here would end the stream over one hiccup.
             }
             // VFW_E_WRONG_STATE until the first sample lands; keep waiting.
             if Instant::now() >= deadline {
