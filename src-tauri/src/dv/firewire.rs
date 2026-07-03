@@ -15,25 +15,33 @@
 //! ```
 //!
 //! so Windows' own DV codec (qdv.dll) does the decode in-graph. The grabber
-//! buffers the most recent decoded frame and [`FirewireDvSource::next_frame`]
-//! polls it at the preview's pace. Because decode happens in-graph, frames
-//! leave this adapter *pre-decoded*, wrapped in the
-//! [`super::decoder::PREDECODED_MAGIC`] envelope — a documented spike detour
-//! from ADR-0002's raw-DV emission, retired once a real in-Rust DV decoder
-//! lands (raw DV is still required later for recording and cassette
-//! metadata).
+//! buffers the most recent decoded frame and `next_frame` polls it at the
+//! preview's pace. Because decode happens in-graph, frames leave this adapter
+//! *pre-decoded*, wrapped in the [`super::decoder::PREDECODED_MAGIC`]
+//! envelope — a documented spike detour from ADR-0002's raw-DV emission,
+//! retired once a real in-Rust DV decoder lands (raw DV is still required
+//! later for recording and cassette metadata).
 //!
 //! ## Threading
 //!
-//! Every entry point begins by joining the multithreaded COM apartment
-//! (`CoInitializeEx(COINIT_MULTITHREADED)`), because Tauri calls commands and
-//! the preview loop from different threads. The apartment is intentionally
-//! never left — it must outlive the graph, which lives as long as the app.
+//! All COM work lives on one dedicated worker thread that joins the
+//! multithreaded apartment once and owns every DirectShow object for the app's
+//! lifetime; the public API talks to it over channels. Nothing here may
+//! initialize COM on the caller's thread: the first scan runs on the *main*
+//! thread before the window exists, and tao's window creation panics with
+//! `RPC_E_CHANGED_MODE` if the main thread was already pulled into the MTA
+//! (this crashed the app on launch). The channel round-trip also keeps
+//! interface pointers on their home thread, so `FirewireDvSource` is an
+//! ordinary `Send` handle with no `unsafe impl`.
 
 // The hand-declared SampleGrabber vtable mirrors qedit.h's PascalCase names.
 #![allow(non_snake_case)]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::mpsc;
+use std::sync::OnceLock;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::core::{
@@ -97,16 +105,118 @@ unsafe trait ISampleGrabber: IUnknown {
     unsafe fn SetCallback(&self, callback: *mut c_void, which_method: i32) -> HRESULT;
 }
 
-/// Joins the process-wide multithreaded COM apartment; safe to call on any
-/// thread, any number of times. `RPC_E_CHANGED_MODE` (the thread is already
-/// STA, e.g. Tauri's main thread) is tolerated — STA threads can still use
-/// MTA-created COM objects here because DirectShow's core objects aggregate
-/// the free-threaded marshaler.
-fn join_mta() {
+/// Work the public API posts to the COM worker thread. Every variant carries
+/// the sender for its reply (fire-and-forget for `Close`).
+enum Request {
+    Scan(mpsc::Sender<Vec<DvSourceInfo>>),
+    Open(String, mpsc::Sender<Option<u64>>),
+    NextFrame(u64, mpsc::Sender<Option<DvFrame>>),
+    Close(u64),
+}
+
+/// Hands out the channel to the lazily-spawned COM worker thread.
+fn worker() -> &'static mpsc::Sender<Request> {
+    static WORKER: OnceLock<mpsc::Sender<Request>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let (sender, receiver) = mpsc::channel();
+        thread::Builder::new()
+            .name("dv-firewire-com".into())
+            .spawn(move || serve(receiver))
+            .expect("the firewire COM worker thread must spawn");
+        sender
+    })
+}
+
+/// Posts one request and waits for its reply; `None` when the worker is gone
+/// (it never exits on its own — this is belt-and-braces, not a code path).
+fn round_trip<T>(build: impl FnOnce(mpsc::Sender<T>) -> Request) -> Option<T> {
+    let (reply, response) = mpsc::channel();
+    worker().send(build(reply)).ok()?;
+    response.recv().ok()
+}
+
+/// The worker thread: joins the MTA once, then owns every DirectShow object —
+/// open graphs live in `graphs`, keyed by the handle their `FirewireDvSource`
+/// carries.
+fn serve(receiver: mpsc::Receiver<Request>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
+    let mut graphs: HashMap<u64, GraphSource> = HashMap::new();
+    let mut next_handle: u64 = 0;
+    while let Ok(request) = receiver.recv() {
+        match request {
+            Request::Scan(reply) => {
+                let _ = reply.send(scan_devices());
+            }
+            Request::Open(id, reply) => {
+                let handle = match GraphSource::build(&id) {
+                    Ok(graph) => {
+                        next_handle += 1;
+                        graphs.insert(next_handle, graph);
+                        Some(next_handle)
+                    }
+                    Err(error) => {
+                        eprintln!("firewire: opening {id} failed: {error}");
+                        None
+                    }
+                };
+                let _ = reply.send(handle);
+            }
+            Request::NextFrame(handle, reply) => {
+                let frame = graphs.get_mut(&handle).and_then(GraphSource::next_frame);
+                let _ = reply.send(frame);
+            }
+            Request::Close(handle) => {
+                graphs.remove(&handle);
+            }
+        }
+    }
 }
+
+/// Enumerates connected DV devices: video-input devices living on the AV/C
+/// bus. The device path doubles as the source id, so `open` can re-find the
+/// exact device.
+pub fn enumerate() -> Vec<DvSourceInfo> {
+    round_trip(Request::Scan).unwrap_or_default()
+}
+
+/// A handle to a running DirectShow capture graph living on the COM worker
+/// thread; frames are fetched over the channel. Dropping the handle tears the
+/// graph down.
+pub struct FirewireDvSource {
+    handle: u64,
+}
+
+impl FirewireDvSource {
+    /// Opens the device with the given id (its device path) and starts the
+    /// capture graph. `None` (with the cause on stderr — spike-grade
+    /// diagnostics) when the device is gone or the graph won't build, which
+    /// the registry surfaces as "source not detected".
+    pub fn open(id: &str) -> Option<FirewireDvSource> {
+        let id = id.to_string();
+        round_trip(|reply| Request::Open(id, reply))
+            .flatten()
+            .map(|handle| FirewireDvSource { handle })
+    }
+}
+
+impl DvSource for FirewireDvSource {
+    /// Fetches the graph's latest decoded frame, waiting out the tape-lock
+    /// delay after start. `None` once no frame arrives within
+    /// [`FRAME_WAIT_TIMEOUT`] (no signal), which stops the preview cleanly.
+    fn next_frame(&mut self) -> Option<DvFrame> {
+        round_trip(|reply| Request::NextFrame(self.handle, reply)).flatten()
+    }
+}
+
+impl Drop for FirewireDvSource {
+    fn drop(&mut self) {
+        let _ = worker().send(Request::Close(self.handle));
+    }
+}
+
+// Everything below runs exclusively on the COM worker thread.
 
 /// Reads a named BSTR property (e.g. `FriendlyName`, `DevicePath`) from a
 /// device moniker's property bag.
@@ -159,11 +269,8 @@ fn video_input_monikers() -> Vec<(IMoniker, IPropertyBag)> {
     found
 }
 
-/// Enumerates connected DV devices: video-input devices living on the AV/C
-/// bus. The device path doubles as the source id, so `open` can re-find the
-/// exact device.
-pub fn enumerate() -> Vec<DvSourceInfo> {
-    join_mta();
+/// Worker-side scan: AV/C devices in the video-input category.
+fn scan_devices() -> Vec<DvSourceInfo> {
     video_input_monikers()
         .into_iter()
         .filter_map(|(_, bag)| {
@@ -185,8 +292,9 @@ pub fn enumerate() -> Vec<DvSourceInfo> {
 }
 
 /// A running DirectShow capture graph over one DV device. Holding the COM
-/// pointers keeps the graph alive; drop stops it.
-pub struct FirewireDvSource {
+/// pointers keeps the graph alive; drop stops it. Lives on the worker thread
+/// only.
+struct GraphSource {
     // Kept for graph lifetime even though only `control` and `grabber` are
     // called after construction.
     _graph: IGraphBuilder,
@@ -198,30 +306,8 @@ pub struct FirewireDvSource {
     bottom_up: bool,
 }
 
-// The COM pointers are created in the multithreaded apartment (`join_mta`),
-// whose objects may be called from any thread, and the pipeline additionally
-// serializes all access behind the `PreviewController` mutex. windows-rs
-// leaves interfaces `!Send` because it cannot know the apartment; here it is
-// pinned by construction.
-unsafe impl Send for FirewireDvSource {}
-
-impl FirewireDvSource {
-    /// Opens the device with the given id (its device path) and starts the
-    /// capture graph. `None` (with the cause on stderr — spike-grade
-    /// diagnostics) when the device is gone or the graph won't build, which
-    /// the registry surfaces as "source not detected".
-    pub fn open(id: &str) -> Option<FirewireDvSource> {
-        join_mta();
-        match Self::build_graph(id) {
-            Ok(source) => Some(source),
-            Err(error) => {
-                eprintln!("firewire: opening {id} failed: {error}");
-                None
-            }
-        }
-    }
-
-    fn build_graph(id: &str) -> windows::core::Result<FirewireDvSource> {
+impl GraphSource {
+    fn build(id: &str) -> windows::core::Result<GraphSource> {
         unsafe {
             let device = Self::bind_device(id)?;
 
@@ -264,7 +350,7 @@ impl FirewireDvSource {
             let control: IMediaControl = graph.cast()?;
             control.Run()?;
 
-            Ok(FirewireDvSource {
+            Ok(GraphSource {
                 _graph: graph,
                 control,
                 grabber,
@@ -318,6 +404,37 @@ impl FirewireDvSource {
         geometry
     }
 
+    /// Polls the grabber's latest decoded frame, waiting out the tape-lock
+    /// delay after start. `None` once no frame arrives within
+    /// [`FRAME_WAIT_TIMEOUT`] (no signal).
+    fn next_frame(&mut self) -> Option<DvFrame> {
+        let expected = self.width * self.height * 3;
+        let deadline = Instant::now() + FRAME_WAIT_TIMEOUT;
+        loop {
+            let mut size: i32 = 0;
+            let probed = unsafe {
+                self.grabber
+                    .GetCurrentBuffer(&mut size, std::ptr::null_mut())
+            };
+            if probed.is_ok() && size as usize >= expected {
+                let mut dib = vec![0u8; size as usize];
+                unsafe {
+                    self.grabber
+                        .GetCurrentBuffer(&mut size, dib.as_mut_ptr() as *mut c_void)
+                        .ok()
+                        .ok()?;
+                }
+                return Some(self.to_frame(&dib[..expected]));
+            }
+            // VFW_E_WRONG_STATE until the first sample lands; keep waiting.
+            if Instant::now() >= deadline {
+                eprintln!("firewire: no frame within {FRAME_WAIT_TIMEOUT:?} — no signal?");
+                return None;
+            }
+            std::thread::sleep(FRAME_POLL_INTERVAL);
+        }
+    }
+
     /// Converts the grabber's bottom-up BGR DIB into the pipeline's top-down
     /// RGB, then wraps it in the pre-decoded envelope.
     fn to_frame(&self, dib: &[u8]) -> DvFrame {
@@ -345,41 +462,7 @@ impl FirewireDvSource {
     }
 }
 
-impl DvSource for FirewireDvSource {
-    /// Polls the grabber's latest decoded frame, waiting out the tape-lock
-    /// delay after start. `None` once no frame arrives within
-    /// [`FRAME_WAIT_TIMEOUT`] (no signal), which stops the preview cleanly.
-    fn next_frame(&mut self) -> Option<DvFrame> {
-        join_mta();
-        let expected = self.width * self.height * 3;
-        let deadline = Instant::now() + FRAME_WAIT_TIMEOUT;
-        loop {
-            let mut size: i32 = 0;
-            let probed = unsafe {
-                self.grabber
-                    .GetCurrentBuffer(&mut size, std::ptr::null_mut())
-            };
-            if probed.is_ok() && size as usize >= expected {
-                let mut dib = vec![0u8; size as usize];
-                unsafe {
-                    self.grabber
-                        .GetCurrentBuffer(&mut size, dib.as_mut_ptr() as *mut c_void)
-                        .ok()
-                        .ok()?;
-                }
-                return Some(self.to_frame(&dib[..expected]));
-            }
-            // VFW_E_WRONG_STATE until the first sample lands; keep waiting.
-            if Instant::now() >= deadline {
-                eprintln!("firewire: no frame within {FRAME_WAIT_TIMEOUT:?} — no signal?");
-                return None;
-            }
-            std::thread::sleep(FRAME_POLL_INTERVAL);
-        }
-    }
-}
-
-impl Drop for FirewireDvSource {
+impl Drop for GraphSource {
     fn drop(&mut self) {
         unsafe {
             let _ = self.control.Stop();
