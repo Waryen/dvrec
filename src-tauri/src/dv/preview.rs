@@ -180,8 +180,13 @@ impl PreviewController {
         match source.next_signal() {
             DvSignal::NoSignal => PreviewEvent::NoSignal,
             DvSignal::Frame(frame) => {
-                let standard = VideoStandard::of_frame(&frame).unwrap_or(VideoStandard::Pal);
                 let image = pipeline.decoder.decode(&frame);
+                // The decoded geometry outranks the raw byte length: it also
+                // classifies pre-decoded envelopes (Firewire spike), whose
+                // frame size matches no raw DV standard.
+                let standard = VideoStandard::of_image(&image)
+                    .or_else(|| VideoStandard::of_frame(&frame))
+                    .unwrap_or(VideoStandard::Pal);
                 PreviewEvent::Frame {
                     jpeg: encode_jpeg(&image),
                     standard,
@@ -429,6 +434,33 @@ mod tests {
     }
 
     #[test]
+    fn predecoded_frames_report_the_standard_of_their_decoded_geometry() {
+        // The Firewire spike adapter emits pre-decoded envelopes whose byte
+        // length matches no raw DV frame size; the decoded image's geometry
+        // is what declares the standard (NTSC here → NTSC pacing and label).
+        let ntsc_image = RgbImage::solid(720, 480, [10, 20, 30]);
+        let clip = crate::dv::decoder::encode_predecoded(&ntsc_image)
+            .as_bytes()
+            .to_vec();
+        struct PredecodedSource(Vec<u8>);
+        impl crate::dv::DvSource for PredecodedSource {
+            fn next_signal(&mut self) -> crate::dv::DvSignal {
+                crate::dv::DvSignal::Frame(crate::dv::DvFrame::new(self.0.clone()))
+            }
+        }
+        let controller = PreviewController::new(Box::new(MinimalDvDecoder));
+        controller.set_source(Box::new(PredecodedSource(clip)));
+        let ticket = controller.begin().expect("preview begins");
+
+        match controller.next_event(&ticket) {
+            PreviewEvent::Frame { standard, .. } => {
+                assert_eq!(standard, VideoStandard::Ntsc);
+            }
+            other => panic!("expected a frame, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn frames_report_their_video_standard() {
         let ntsc_clip = synth::clip(VideoStandard::Ntsc, &[[10, 20, 30]]);
         let controller = controller_with(Box::new(MockDvSource::from_bytes(ntsc_clip)));
@@ -454,7 +486,11 @@ mod tests {
 
         let jpeg = encode_jpeg(&frame);
 
-        assert_eq!(&jpeg[0..2], &[0xFF, 0xD8], "JPEG must start with an SOI marker");
+        assert_eq!(
+            &jpeg[0..2],
+            &[0xFF, 0xD8],
+            "JPEG must start with an SOI marker"
+        );
         assert_eq!(
             &jpeg[jpeg.len() - 2..],
             &[0xFF, 0xD9],
@@ -462,7 +498,9 @@ mod tests {
         );
         // Round-trip through an independent decoder to confirm it is real JPEG
         // of the right size.
-        let decoded = image::load_from_memory(&jpeg).expect("valid JPEG").to_rgb8();
+        let decoded = image::load_from_memory(&jpeg)
+            .expect("valid JPEG")
+            .to_rgb8();
         assert_eq!(decoded.dimensions(), (16, 16));
     }
 

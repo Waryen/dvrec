@@ -2,6 +2,8 @@
 //! (decode, preview transport). See `docs/adr/0002-*` and `docs/adr/0003-*`.
 
 pub mod decoder;
+#[cfg(all(target_os = "windows", feature = "firewire-source"))]
+pub mod firewire;
 pub mod mock_source;
 pub mod pacing;
 pub mod preview;
@@ -105,6 +107,17 @@ impl VideoStandard {
         match frame.len() {
             PAL_FRAME_BYTES => Some(VideoStandard::Pal),
             NTSC_FRAME_BYTES => Some(VideoStandard::Ntsc),
+            _ => None,
+        }
+    }
+
+    /// Classifies a decoded image by its line count (576 → PAL, 480 → NTSC).
+    /// This is the truthful signal for pre-decoded frames (the Firewire spike
+    /// envelope), whose byte length matches no raw DV frame size.
+    pub fn of_image(image: &decoder::RgbImage) -> Option<VideoStandard> {
+        match image.height {
+            576 => Some(VideoStandard::Pal),
+            480 => Some(VideoStandard::Ntsc),
             _ => None,
         }
     }

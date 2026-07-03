@@ -275,7 +275,10 @@ mod tests {
         let snapshot = registry.scan();
 
         assert!(snapshot.sources.is_empty());
-        assert_eq!(snapshot.active_id, None, "a vanished source cannot stay active");
+        assert_eq!(
+            snapshot.active_id, None,
+            "a vanished source cannot stay active"
+        );
         assert!(!preview.has_source());
         assert!(!preview.is_running(), "preview must stop, not freeze");
     }

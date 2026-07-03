@@ -36,8 +36,14 @@ jobs:
       - name: Frontend tests (Vitest)
         run: pnpm test
 
+      # Once featureless (the no-adapter catalog) and once with the mock
+      # adapter compiled in — the mock is where the pipeline's behavior
+      # actually lives, and without --features those tests never build.
       - name: Rust tests (cargo test)
         run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Rust tests, mock adapter (cargo test --features mock-source)
+        run: cargo test --manifest-path src-tauri/Cargo.toml --features mock-source
 
       - name: Build Windows app (tauri build)
         run: pnpm tauri build

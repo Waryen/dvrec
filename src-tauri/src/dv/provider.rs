@@ -1,13 +1,18 @@
 //! Enumerates/opens a `DvSource`. Enumeration is a separate factory from the
 //! port because it precedes having a source (ADR-0002). Which adapters exist
 //! is a compile-time choice: `--features mock-source` bundles the
-//! hardware-free fixture replayer; the real Firewire adapter is deferred, so
-//! without the feature a scan finds nothing (the UI's empty state).
+//! hardware-free fixture replayer, `--features firewire-source` the real
+//! DirectShow adapter (Windows only, issue #2 spike). The features compose —
+//! a build with both lists the mock next to any connected camcorder — and
+//! with neither a scan finds nothing (the UI's empty state).
 
 use super::{DvSource, DvSourceCatalog, DvSourceInfo};
 
 #[cfg(feature = "mock-source")]
 use super::mock_source::MockDvSource;
+
+#[cfg(all(target_os = "windows", feature = "firewire-source"))]
+use super::firewire;
 
 /// The bundled synthetic DV clip, replayed by the mock source. Regenerate with
 /// `cargo run --example generate_fixture`; swap this file for a real capture to
@@ -23,36 +28,46 @@ const MOCK_SOURCE_ID: &str = "mock-fixture";
 /// this build.
 pub struct DvSourceProvider;
 
-#[cfg(feature = "mock-source")]
 impl DvSourceCatalog for DvSourceProvider {
+    /// Real devices first, so the registry's "auto-select the first source"
+    /// picks the camcorder over the mock when both are compiled in.
     fn scan(&self) -> Vec<DvSourceInfo> {
-        vec![DvSourceInfo {
+        #[allow(unused_mut)]
+        let mut sources = Vec::new();
+
+        #[cfg(all(target_os = "windows", feature = "firewire-source"))]
+        sources.extend(firewire::enumerate());
+
+        #[cfg(feature = "mock-source")]
+        sources.push(DvSourceInfo {
             id: MOCK_SOURCE_ID.to_string(),
             name: "Mock DV source".to_string(),
             detail: "Synthetic PAL fixture".to_string(),
-        }]
+        });
+
+        sources
     }
 
     fn open(&self, id: &str) -> Option<Box<dyn DvSource + Send>> {
-        (id == MOCK_SOURCE_ID)
-            .then(|| Box::new(MockDvSource::from_bytes(BUNDLED_FIXTURE.to_vec())) as _)
-    }
-}
+        #[cfg(feature = "mock-source")]
+        if id == MOCK_SOURCE_ID {
+            return Some(Box::new(MockDvSource::from_bytes(BUNDLED_FIXTURE.to_vec())));
+        }
 
-/// Real Firewire enumeration is deferred to the on-rig spike (issue #2
-/// remainder); until it lands, a build without `mock-source` detects nothing.
-#[cfg(not(feature = "mock-source"))]
-impl DvSourceCatalog for DvSourceProvider {
-    fn scan(&self) -> Vec<DvSourceInfo> {
-        Vec::new()
-    }
+        #[cfg(all(target_os = "windows", feature = "firewire-source"))]
+        if let Some(source) = firewire::FirewireDvSource::open(id) {
+            return Some(Box::new(source));
+        }
 
-    fn open(&self, _id: &str) -> Option<Box<dyn DvSource + Send>> {
+        let _ = id;
         None
     }
 }
 
-#[cfg(all(test, feature = "mock-source"))]
+// The mock-only assertions below assume the catalog holds exactly the mock;
+// a firewire build's catalog depends on what hardware is plugged in, so the
+// module stays out of that configuration.
+#[cfg(all(test, feature = "mock-source", not(feature = "firewire-source")))]
 mod tests {
     use super::*;
     use crate::dv::decoder::MinimalDvDecoder;
@@ -63,7 +78,11 @@ mod tests {
     fn scan_detects_the_bundled_mock_source() {
         let sources = DvSourceProvider.scan();
 
-        assert_eq!(sources.len(), 1, "the mock build bundles exactly one source");
+        assert_eq!(
+            sources.len(),
+            1,
+            "the mock build bundles exactly one source"
+        );
         assert_eq!(sources[0].id, "mock-fixture");
         assert_eq!(sources[0].name, "Mock DV source");
         assert_eq!(sources[0].detail, "Synthetic PAL fixture");
@@ -99,16 +118,20 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(feature = "mock-source")))]
+#[cfg(all(
+    test,
+    not(feature = "mock-source"),
+    not(all(target_os = "windows", feature = "firewire-source"))
+))]
 mod tests {
     use super::*;
     use crate::dv::DvSourceCatalog;
 
     #[test]
-    fn scan_detects_nothing_until_the_real_adapter_lands() {
+    fn scan_detects_nothing_without_a_compiled_in_adapter() {
         assert!(
             DvSourceProvider.scan().is_empty(),
-            "without the real Firewire adapter there is nothing to detect",
+            "with no adapter compiled in there is nothing to detect",
         );
     }
 

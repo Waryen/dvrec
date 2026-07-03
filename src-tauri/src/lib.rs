@@ -115,7 +115,8 @@ pub fn run() {
     // Detect sources once at startup so the UI opens with the catalog's truth;
     // what the catalog contains is the build's concern (mock fixture with
     // `--features mock-source`, nothing until the real adapter lands).
-    let mut registry = SourceRegistry::new(Box::new(dv::provider::DvSourceProvider), controller.clone());
+    let mut registry =
+        SourceRegistry::new(Box::new(dv::provider::DvSourceProvider), controller.clone());
     registry.scan();
 
     tauri::Builder::default()

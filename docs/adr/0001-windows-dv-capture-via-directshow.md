@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Windows DV capture via native DirectShow
@@ -23,6 +23,9 @@ regardless, so adding a second media stack purely for decode/mux is not worth it
 
 ## Status
 
-`proposed` — pending confirmation on the real Firewire rig that `msdv.sys` binds on the target
-Windows version and host controller, and that a live frame reaches the screen. This is exactly
-what the capture spike (issue #2) validates; flip to `accepted` once it does.
+`accepted` — confirmed on the real Firewire rig (2026-07-03, issue #2 spike): `msdv.sys` bound
+the camcorder as an AV/C video-input device, the DirectShow graph delivered live decoded frames
+to the preview at a smooth rate, and Windows' own DV codec (qdv.dll) handled the DV25 decode
+in-graph. One launch-blocking gotcha is recorded in `dv/firewire.rs`: COM must stay off the
+main thread (tao's `OleInitialize` requires an STA main thread), so all DirectShow work lives
+on a dedicated worker thread.
