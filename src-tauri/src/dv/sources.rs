@@ -105,7 +105,7 @@ impl SourceRegistry {
 mod tests {
     use super::*;
     use crate::dv::decoder::MinimalDvDecoder;
-    use crate::dv::preview::PreviewController;
+    use crate::dv::preview::{PreviewController, PreviewEvent, PreviewTicket};
     use crate::dv::test_support::{assert_close, source_of, top_left_pixel};
     use crate::dv::{DvSource, DvSourceCatalog, DvSourceInfo};
     use std::sync::{Arc, Mutex};
@@ -172,9 +172,11 @@ mod tests {
         (registry, preview)
     }
 
-    fn preview_pixel(preview: &PreviewController) -> [u8; 3] {
-        let jpeg = preview.next_jpeg().expect("a preview frame");
-        top_left_pixel(&jpeg)
+    fn preview_pixel(preview: &PreviewController, ticket: &PreviewTicket) -> [u8; 3] {
+        match preview.next_event(ticket) {
+            PreviewEvent::Frame { jpeg, .. } => top_left_pixel(&jpeg),
+            other => panic!("expected a preview frame, got {other:?}"),
+        }
     }
 
     #[test]
@@ -211,8 +213,8 @@ mod tests {
         let snapshot = registry.scan();
 
         assert_eq!(snapshot.active_id.as_deref(), Some("cam-1"));
-        preview.start();
-        assert_close(preview_pixel(&preview), [200, 40, 40]);
+        let ticket = preview.begin().expect("preview begins");
+        assert_close(preview_pixel(&preview, &ticket), [200, 40, 40]);
     }
 
     #[test]
@@ -220,14 +222,14 @@ mod tests {
         let catalog = StubCatalog::of(&[("cam-1", [200, 40, 40]), ("cam-2", [40, 200, 40])]);
         let (mut registry, preview) = registry_over(&catalog);
         registry.scan();
-        preview.start();
-        assert_close(preview_pixel(&preview), [200, 40, 40]);
+        let ticket = preview.begin().expect("preview begins");
+        assert_close(preview_pixel(&preview, &ticket), [200, 40, 40]);
 
         let snapshot = registry.select("cam-2").expect("cam-2 was detected");
 
         assert_eq!(snapshot.active_id.as_deref(), Some("cam-2"));
         assert_close(
-            preview_pixel(&preview),
+            preview_pixel(&preview, &ticket),
             [40, 200, 40],
             // the running preview switches to the newly selected source
         );
@@ -266,8 +268,8 @@ mod tests {
         let catalog = StubCatalog::of(&[("cam-1", [200, 40, 40])]);
         let (mut registry, preview) = registry_over(&catalog);
         registry.scan();
-        preview.start();
-        preview_pixel(&preview);
+        let ticket = preview.begin().expect("preview begins");
+        preview_pixel(&preview, &ticket);
 
         catalog.set(&[]);
         let snapshot = registry.scan();
@@ -288,8 +290,8 @@ mod tests {
         let snapshot = registry.scan();
 
         assert_eq!(snapshot.active_id.as_deref(), Some("cam-2"));
-        preview.start();
-        assert_close(preview_pixel(&preview), [40, 200, 40]);
+        let ticket = preview.begin().expect("preview begins");
+        assert_close(preview_pixel(&preview, &ticket), [40, 200, 40]);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! whole capture pipeline runs in dev/CI with no Firewire card (ADR-0002).
 
 use super::synth::{GAP_MAGIC, HEADER_SECTION_ID, PAYLOAD_MAGIC_RANGE};
-use super::{DvFrame, DvSignal, DvSource, VideoStandard, PAL_FRAME_BYTES};
+use super::{DvFrame, DvSignal, DvSource, VideoStandard};
 
 /// Replays a `.dv` byte clip as a `DvSource`, slicing it into frames of the
 /// standard the clip's first header block declares (PAL or NTSC).
@@ -55,7 +55,7 @@ impl DvSource for MockDvSource {
 mod tests {
     use super::*;
     use crate::dv::synth::{self, PAYLOAD_COLOR_RANGE};
-    use crate::dv::{NTSC_FRAME_BYTES, VideoStandard};
+    use crate::dv::{NTSC_FRAME_BYTES, PAL_FRAME_BYTES};
 
     /// Unwraps a signal expected to carry a frame and returns its payload color.
     fn frame_color(signal: DvSignal) -> [u8; 3] {

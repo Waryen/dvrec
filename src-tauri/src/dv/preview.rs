@@ -2,15 +2,20 @@
 //! individual JPEG frames over a Tauri IPC `Channel`, which the webview turns
 //! into per-frame blob URLs on an `<img>` (ADR-0005, superseding the MJPEG
 //! design of ADR-0003 — Tauri's custom-scheme responder delivers only a single
-//! finite body, so it cannot stream continuously).
+//! finite body, so it cannot stream continuously). A second channel carries
+//! [`PreviewStatus`] transitions (geometry, signal loss, teardown) so the UI
+//! renders signal loss as a state instead of freezing on a stale frame.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use image::{codecs::jpeg::JpegEncoder, ExtendedColorType};
+use serde::Serialize;
 
 use super::decoder::RgbImage;
-use super::{DvDecoder, DvSignal, DvSource};
+use super::pacing::FramePacer;
+use super::{DvDecoder, DvSignal, DvSource, VideoStandard};
 
 /// Encodes a decoded frame as JPEG bytes for the preview stream.
 pub fn encode_jpeg(image: &RgbImage) -> Vec<u8> {
@@ -34,13 +39,65 @@ struct Pipeline {
     decoder: Box<dyn DvDecoder + Send>,
 }
 
+/// Admits the one streaming loop a [`PreviewController::begin`] call started.
+/// A ticket from before a stop/restart is *stale*: the controller answers its
+/// polls with [`PreviewEvent::Stopped`], so a lingering streamer thread dies
+/// instead of double-pumping frames next to its successor.
+#[derive(Debug)]
+pub struct PreviewTicket {
+    generation: u64,
+}
+
+/// One poll of a running preview, as consumed by the streaming loop.
+#[derive(Debug, PartialEq)]
+pub enum PreviewEvent {
+    /// The next preview frame, JPEG-encoded, plus the standard it was decoded
+    /// at (which fixes the pacing interval and the geometry the UI reports).
+    Frame {
+        jpeg: Vec<u8>,
+        standard: VideoStandard,
+    },
+    /// The source is present but currently carries no usable signal (no tape,
+    /// stopped deck, dropout). The preview stays running and keeps polling.
+    NoSignal,
+    /// The preview is stopped, the source slot is empty, or the ticket is
+    /// stale: the streaming loop must tear down.
+    Stopped,
+}
+
+/// UI-facing stream state, pushed over the status channel on every
+/// transition. Serializes as `{"state": "signal", "width": …}` /
+/// `{"state": "noSignal"}` / `{"state": "stopped"}`.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum PreviewStatus {
+    Signal {
+        width: usize,
+        height: usize,
+        standard: &'static str,
+    },
+    NoSignal,
+    Stopped,
+}
+
+impl PreviewStatus {
+    pub fn signal(standard: VideoStandard) -> Self {
+        PreviewStatus::Signal {
+            width: standard.width(),
+            height: standard.height(),
+            standard: standard.label(),
+        }
+    }
+}
+
 /// Drives the preview lifecycle. Shared (cheaply cloneable) between the
-/// `start_preview`/`stop_preview` commands and the async-URI stream handler,
-/// which loops `next_chunk` at real-time pace while `is_running`. Stopping
-/// flips the flag so the handler's loop ends and the stream tears down.
+/// `start_preview`/`stop_preview` commands and the streaming thread, which
+/// polls [`PreviewController::next_event`] at frame rate until it yields
+/// [`PreviewEvent::Stopped`].
 #[derive(Clone)]
 pub struct PreviewController {
     running: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
     pipeline: Arc<Mutex<Pipeline>>,
 }
 
@@ -50,6 +107,7 @@ impl PreviewController {
     pub fn new(decoder: Box<dyn DvDecoder + Send>) -> Self {
         PreviewController {
             running: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(AtomicU64::new(0)),
             pipeline: Arc::new(Mutex::new(Pipeline {
                 source: None,
                 decoder,
@@ -57,16 +115,36 @@ impl PreviewController {
         }
     }
 
-    pub fn start(&self) {
-        self.running.store(true, Ordering::SeqCst);
+    /// Starts the preview and admits one streaming loop, or `None` when a
+    /// stream is already running (the compare-exchange makes two racing
+    /// `start_preview` calls admit exactly one streamer).
+    pub fn begin(&self) -> Option<PreviewTicket> {
+        self.running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()?;
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        Some(PreviewTicket { generation })
     }
 
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
     }
 
+    /// Teardown from inside a streaming loop (its channel closed): stops the
+    /// preview only if this ticket's stream is still the current one, so a
+    /// stale streamer's death cannot kill its successor.
+    pub fn release(&self, ticket: &PreviewTicket) {
+        if self.owns(ticket) {
+            self.stop();
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
+    }
+
+    fn owns(&self, ticket: &PreviewTicket) -> bool {
+        self.generation.load(Ordering::SeqCst) == ticket.generation
     }
 
     /// Swaps the selected source into the pipeline; a running preview switches
@@ -89,19 +167,87 @@ impl PreviewController {
         pipeline.source.is_some()
     }
 
-    /// Pulls the next preview frame as JPEG bytes, or `None` when the preview
-    /// is stopped, no source is selected, or the source is exhausted.
-    pub fn next_jpeg(&self) -> Option<Vec<u8>> {
-        if !self.is_running() {
-            return None;
+    /// Polls the pipeline for the ticket's next event: a decoded frame,
+    /// explicit signal loss, or teardown (stopped / no source / stale ticket).
+    pub fn next_event(&self, ticket: &PreviewTicket) -> PreviewEvent {
+        if !self.is_running() || !self.owns(ticket) {
+            return PreviewEvent::Stopped;
         }
         let mut pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
-        let frame = match pipeline.source.as_mut()?.next_signal() {
-            DvSignal::Frame(frame) => frame,
-            DvSignal::NoSignal => return None,
+        let Some(source) = pipeline.source.as_mut() else {
+            return PreviewEvent::Stopped;
         };
-        let image = pipeline.decoder.decode(&frame);
-        Some(encode_jpeg(&image))
+        match source.next_signal() {
+            DvSignal::NoSignal => PreviewEvent::NoSignal,
+            DvSignal::Frame(frame) => {
+                let standard = VideoStandard::of_frame(&frame).unwrap_or(VideoStandard::Pal);
+                let image = pipeline.decoder.decode(&frame);
+                PreviewEvent::Frame {
+                    jpeg: encode_jpeg(&image),
+                    standard,
+                }
+            }
+        }
+    }
+}
+
+/// What the streaming loop pushes to the UI: frame bytes on the frame
+/// channel, status transitions on the status channel.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamMessage {
+    Frame(Vec<u8>),
+    Status(PreviewStatus),
+}
+
+/// The receiving end of the stream went away (webview closed the channel).
+#[derive(Debug)]
+pub struct ChannelClosed;
+
+/// The preview streaming loop: polls `controller` for events, emits frames
+/// and status *transitions* (not per-tick repeats), and paces on the frame
+/// standard's deadline grid. Injected `sleep`/`now` keep it testable against
+/// a simulated clock at full rate; production passes `thread::sleep` and
+/// `Instant::now`. Returns when the preview stops or the channel closes,
+/// releasing the stream in the latter case so a new one can begin.
+pub fn run_preview_stream(
+    controller: &PreviewController,
+    ticket: &PreviewTicket,
+    mut emit: impl FnMut(StreamMessage) -> Result<(), ChannelClosed>,
+    mut sleep: impl FnMut(Duration),
+    now: impl Fn() -> Instant,
+) {
+    let mut pacer = FramePacer::new(VideoStandard::Pal.frame_interval());
+    let mut last_status: Option<PreviewStatus> = None;
+    loop {
+        let event = controller.next_event(ticket);
+        let status = match &event {
+            PreviewEvent::Stopped => PreviewStatus::Stopped,
+            PreviewEvent::NoSignal => PreviewStatus::NoSignal,
+            PreviewEvent::Frame { standard, .. } => PreviewStatus::signal(*standard),
+        };
+        if last_status.as_ref() != Some(&status) {
+            if emit(StreamMessage::Status(status.clone())).is_err() {
+                controller.release(ticket);
+                return;
+            }
+            last_status = Some(status);
+        }
+        match event {
+            PreviewEvent::Stopped => return,
+            PreviewEvent::NoSignal => {
+                // Keep polling for recovery at frame cadence — losing the
+                // signal must not turn the loop into a busy spin.
+                sleep(pacer.delay_until_next(now()));
+            }
+            PreviewEvent::Frame { jpeg, standard } => {
+                pacer.set_interval(standard.frame_interval());
+                if emit(StreamMessage::Frame(jpeg)).is_err() {
+                    controller.release(ticket);
+                    return;
+                }
+                sleep(pacer.delay_until_next(now()));
+            }
+        }
     }
 }
 
@@ -109,47 +255,122 @@ impl PreviewController {
 mod tests {
     use super::*;
     use crate::dv::decoder::MinimalDvDecoder;
+    use crate::dv::mock_source::MockDvSource;
     use crate::dv::test_support::{assert_close, source_of, top_left_pixel};
+    use crate::dv::{synth, VideoStandard};
+    use std::cell::{Cell, RefCell};
+    use std::time::{Duration, Instant};
 
-    fn controller() -> PreviewController {
+    fn controller_with(source: Box<MockDvSource>) -> PreviewController {
         let controller = PreviewController::new(Box::new(MinimalDvDecoder));
-        controller.set_source(source_of([1, 2, 3]));
+        controller.set_source(source);
         controller
     }
 
+    fn controller() -> PreviewController {
+        controller_with(source_of([1, 2, 3]))
+    }
+
+    /// A source whose clip alternates a red frame, two dropout slots, and a
+    /// green frame — the signal-loss/recovery script used across these tests.
+    fn dropout_source() -> Box<MockDvSource> {
+        let mut clip = synth::encode_frame(VideoStandard::Pal, [200, 40, 40])
+            .as_bytes()
+            .to_vec();
+        clip.extend_from_slice(synth::encode_dropout(VideoStandard::Pal).as_bytes());
+        clip.extend_from_slice(synth::encode_dropout(VideoStandard::Pal).as_bytes());
+        clip.extend_from_slice(
+            synth::encode_frame(VideoStandard::Pal, [40, 200, 40]).as_bytes(),
+        );
+        Box::new(MockDvSource::from_bytes(clip))
+    }
+
+    fn frame_pixel(event: PreviewEvent) -> [u8; 3] {
+        match event {
+            PreviewEvent::Frame { jpeg, .. } => top_left_pixel(&jpeg),
+            other => panic!("expected a frame, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn produces_nothing_without_a_source() {
+    fn is_stopped_without_a_source() {
         let controller = PreviewController::new(Box::new(MinimalDvDecoder));
 
         assert!(!controller.has_source());
-        controller.start();
-        assert!(
-            controller.next_jpeg().is_none(),
+        let ticket = controller.begin().expect("begins even before a source exists");
+        assert_eq!(
+            controller.next_event(&ticket),
+            PreviewEvent::Stopped,
             "a preview with no source has nothing to stream",
         );
     }
 
     #[test]
-    fn switches_the_stream_when_the_source_is_swapped() {
-        let controller = PreviewController::new(Box::new(MinimalDvDecoder));
-        controller.set_source(source_of([200, 40, 40]));
-        controller.start();
+    fn begin_admits_a_single_streamer_at_a_time() {
+        let controller = controller();
 
-        let before = controller.next_jpeg().expect("frame from the first source");
-        assert_close(top_left_pixel(&before), [200, 40, 40]);
+        let _ticket = controller.begin().expect("first begin");
+
+        assert!(
+            controller.begin().is_none(),
+            "a second begin while running must not admit a second streamer",
+        );
+    }
+
+    #[test]
+    fn a_stale_ticket_is_stopped_after_a_restart() {
+        let controller = controller();
+        let stale = controller.begin().expect("first begin");
+        controller.stop();
+
+        let fresh = controller.begin().expect("restart after stop");
+
+        assert_eq!(
+            controller.next_event(&stale),
+            PreviewEvent::Stopped,
+            "a streamer from before the restart must die, not double-pump frames",
+        );
+        assert!(matches!(
+            controller.next_event(&fresh),
+            PreviewEvent::Frame { .. }
+        ));
+    }
+
+    #[test]
+    fn release_with_a_stale_ticket_leaves_the_new_stream_running() {
+        let controller = controller();
+        let stale = controller.begin().expect("first begin");
+        controller.stop();
+        let fresh = controller.begin().expect("restart after stop");
+
+        controller.release(&stale);
+        assert!(
+            controller.is_running(),
+            "a dead streamer's teardown must not kill its successor",
+        );
+
+        controller.release(&fresh);
+        assert!(!controller.is_running());
+    }
+
+    #[test]
+    fn switches_the_stream_when_the_source_is_swapped() {
+        let controller = controller_with(source_of([200, 40, 40]));
+        let ticket = controller.begin().expect("preview begins");
+
+        assert_close(frame_pixel(controller.next_event(&ticket)), [200, 40, 40]);
 
         // Selecting another source swaps it in without restarting the preview.
         controller.set_source(source_of([40, 200, 40]));
 
-        let after = controller.next_jpeg().expect("frame from the new source");
-        assert_close(top_left_pixel(&after), [40, 200, 40]);
+        assert_close(frame_pixel(controller.next_event(&ticket)), [40, 200, 40]);
     }
 
     #[test]
     fn clearing_the_source_stops_the_preview() {
         let controller = controller();
-        controller.start();
-        controller.next_jpeg().expect("frame while a source is set");
+        let ticket = controller.begin().expect("preview begins");
+        controller.next_event(&ticket);
 
         controller.clear_source();
 
@@ -158,42 +379,73 @@ mod tests {
             !controller.is_running(),
             "losing the source must stop the preview, not freeze it",
         );
-        assert!(controller.next_jpeg().is_none());
+        assert_eq!(controller.next_event(&ticket), PreviewEvent::Stopped);
     }
 
     #[test]
-    fn produces_no_frames_until_started_and_none_after_stop() {
+    fn stops_cleanly_and_can_be_restarted() {
         let controller = controller();
-
-        assert!(!controller.is_running());
-        assert!(controller.next_jpeg().is_none());
-
-        controller.start();
-        assert!(controller.is_running());
-        let jpeg = controller.next_jpeg().expect("a frame while running");
-        assert_eq!(&jpeg[0..2], &[0xFF, 0xD8], "frames are JPEG (SOI marker)");
+        let ticket = controller.begin().expect("preview begins");
+        match controller.next_event(&ticket) {
+            PreviewEvent::Frame { jpeg, .. } => {
+                assert_eq!(&jpeg[0..2], &[0xFF, 0xD8], "frames are JPEG (SOI marker)");
+            }
+            other => panic!("expected a frame, got {other:?}"),
+        }
 
         controller.stop();
         assert!(!controller.is_running());
-        assert!(
-            controller.next_jpeg().is_none(),
+        assert_eq!(
+            controller.next_event(&ticket),
+            PreviewEvent::Stopped,
             "stopping must tear the stream down cleanly",
         );
+
+        let ticket = controller.begin().expect("preview restarts (UI stop/start)");
+        assert!(matches!(
+            controller.next_event(&ticket),
+            PreviewEvent::Frame { .. }
+        ));
     }
 
     #[test]
-    fn can_be_restarted_after_stopping() {
-        let controller = controller();
+    fn passes_signal_loss_through_and_recovers() {
+        let controller = controller_with(dropout_source());
+        let ticket = controller.begin().expect("preview begins");
 
-        controller.start();
-        controller.next_jpeg().expect("frame on first run");
-        controller.stop();
-
-        controller.start();
-        assert!(
-            controller.next_jpeg().is_some(),
-            "preview must resume after a stop/start (UI restart)",
+        assert_close(frame_pixel(controller.next_event(&ticket)), [200, 40, 40]);
+        assert_eq!(controller.next_event(&ticket), PreviewEvent::NoSignal);
+        assert_eq!(
+            controller.next_event(&ticket),
+            PreviewEvent::NoSignal,
+            "signal loss keeps the preview running, it does not end the stream",
         );
+        assert!(controller.is_running());
+        assert_close(
+            frame_pixel(controller.next_event(&ticket)),
+            [40, 200, 40],
+            // the stream recovers cleanly when the signal returns
+        );
+    }
+
+    #[test]
+    fn frames_report_their_video_standard() {
+        let ntsc_clip = synth::clip(VideoStandard::Ntsc, &[[10, 20, 30]]);
+        let controller = controller_with(Box::new(MockDvSource::from_bytes(ntsc_clip)));
+        let ticket = controller.begin().expect("preview begins");
+
+        match controller.next_event(&ticket) {
+            PreviewEvent::Frame { jpeg, standard } => {
+                assert_eq!(standard, VideoStandard::Ntsc);
+                let decoded = image::load_from_memory(&jpeg).expect("valid JPEG");
+                assert_eq!(
+                    (decoded.width(), decoded.height()),
+                    (720, 480),
+                    "an NTSC frame must render at NTSC geometry",
+                );
+            }
+            other => panic!("expected a frame, got {other:?}"),
+        }
     }
 
     #[test]
@@ -212,5 +464,170 @@ mod tests {
         // of the right size.
         let decoded = image::load_from_memory(&jpeg).expect("valid JPEG").to_rgb8();
         assert_eq!(decoded.dimensions(), (16, 16));
+    }
+
+    #[test]
+    fn status_serializes_with_the_shape_the_ui_reads() {
+        let signal = PreviewStatus::signal(VideoStandard::Pal);
+        assert_eq!(
+            serde_json::to_value(&signal).expect("serializable"),
+            serde_json::json!({"state": "signal", "width": 720, "height": 576, "standard": "PAL"}),
+        );
+        assert_eq!(
+            serde_json::to_value(PreviewStatus::NoSignal).expect("serializable"),
+            serde_json::json!({"state": "noSignal"}),
+        );
+        assert_eq!(
+            serde_json::to_value(PreviewStatus::Stopped).expect("serializable"),
+            serde_json::json!({"state": "stopped"}),
+        );
+    }
+
+    /// Drives [`run_preview_stream`] against a fake clock: `sleep` advances
+    /// simulated time instead of blocking, `emit` records each message with
+    /// its simulated timestamp and stops the controller after `max_frames`.
+    fn run_with_fake_clock(
+        controller: &PreviewController,
+        ticket: &PreviewTicket,
+        max_frames: usize,
+    ) -> Vec<(Duration, StreamMessage)> {
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let messages: RefCell<Vec<(Duration, StreamMessage)>> = RefCell::new(Vec::new());
+        let frames = Cell::new(0usize);
+
+        run_preview_stream(
+            controller,
+            ticket,
+            |message| {
+                if matches!(message, StreamMessage::Frame(_)) {
+                    frames.set(frames.get() + 1);
+                }
+                messages
+                    .borrow_mut()
+                    .push((clock.get().duration_since(start), message));
+                if frames.get() >= max_frames {
+                    controller.stop();
+                }
+                Ok(())
+            },
+            |duration| clock.set(clock.get() + duration),
+            || clock.get(),
+        );
+
+        messages.into_inner()
+    }
+
+    fn frame_times(messages: &[(Duration, StreamMessage)]) -> Vec<Duration> {
+        messages
+            .iter()
+            .filter(|(_, message)| matches!(message, StreamMessage::Frame(_)))
+            .map(|(at, _)| *at)
+            .collect()
+    }
+
+    #[test]
+    fn streams_every_frame_on_the_full_rate_grid_without_drift() {
+        let clip = synth::clip(VideoStandard::Pal, &[[200, 40, 40], [40, 200, 40]]);
+        let controller = controller_with(Box::new(MockDvSource::from_bytes(clip)));
+        let ticket = controller.begin().expect("preview begins");
+
+        let messages = run_with_fake_clock(&controller, &ticket, 50);
+
+        let times = frame_times(&messages);
+        assert_eq!(times.len(), 50);
+        for (n, at) in times.iter().enumerate() {
+            assert_eq!(
+                *at,
+                VideoStandard::Pal.frame_interval() * n as u32,
+                "frame {n} must land on the 25 fps grid — no progressive lag",
+            );
+        }
+        assert_eq!(
+            messages.first().map(|(_, m)| m.clone()),
+            Some(StreamMessage::Status(PreviewStatus::signal(VideoStandard::Pal))),
+            "the stream declares its geometry before the first frame",
+        );
+        assert_eq!(
+            messages.last().map(|(_, m)| m.clone()),
+            Some(StreamMessage::Status(PreviewStatus::Stopped)),
+        );
+    }
+
+    #[test]
+    fn paces_ntsc_frames_at_the_ntsc_rate() {
+        let clip = synth::clip(VideoStandard::Ntsc, &[[200, 40, 40], [40, 200, 40]]);
+        let controller = controller_with(Box::new(MockDvSource::from_bytes(clip)));
+        let ticket = controller.begin().expect("preview begins");
+
+        let messages = run_with_fake_clock(&controller, &ticket, 30);
+
+        let times = frame_times(&messages);
+        assert_eq!(times.len(), 30);
+        for (n, at) in times.iter().enumerate() {
+            assert_eq!(
+                *at,
+                VideoStandard::Ntsc.frame_interval() * n as u32,
+                "frame {n} must land on the 30000/1001 fps grid",
+            );
+        }
+    }
+
+    #[test]
+    fn reports_signal_loss_and_recovery_as_status_transitions() {
+        let controller = controller_with(dropout_source());
+        let ticket = controller.begin().expect("preview begins");
+
+        let messages = run_with_fake_clock(&controller, &ticket, 2);
+
+        let sequence: Vec<StreamMessage> = messages
+            .iter()
+            .map(|(_, message)| match message {
+                StreamMessage::Frame(_) => StreamMessage::Frame(Vec::new()),
+                status => status.clone(),
+            })
+            .collect();
+        assert_eq!(
+            sequence,
+            vec![
+                StreamMessage::Status(PreviewStatus::signal(VideoStandard::Pal)),
+                StreamMessage::Frame(Vec::new()),
+                // Two dropout slots collapse into one status change — the UI
+                // is told about transitions, not re-told every tick.
+                StreamMessage::Status(PreviewStatus::NoSignal),
+                StreamMessage::Status(PreviewStatus::signal(VideoStandard::Pal)),
+                StreamMessage::Frame(Vec::new()),
+                StreamMessage::Status(PreviewStatus::Stopped),
+            ],
+        );
+
+        // The dropout stretch still consumes real time: polling stays paced
+        // at frame rate rather than spinning.
+        let times = frame_times(&messages);
+        assert_eq!(
+            times[1] - times[0],
+            VideoStandard::Pal.frame_interval() * 3,
+            "one frame slot plus two dropout slots sit between the frames",
+        );
+    }
+
+    #[test]
+    fn a_closed_channel_releases_the_stream() {
+        let controller = controller();
+        let ticket = controller.begin().expect("preview begins");
+
+        run_preview_stream(
+            &controller,
+            &ticket,
+            |_| Err(ChannelClosed),
+            |_| {},
+            Instant::now,
+        );
+
+        assert!(
+            !controller.is_running(),
+            "a dead webview must release the stream so a new one can begin",
+        );
+        assert!(controller.begin().is_some(), "the preview can start again");
     }
 }

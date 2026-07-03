@@ -27,7 +27,7 @@
 
 use std::ops::Range;
 
-use super::{DvFrame, DSF_BYTE_OFFSET, DSF_PAL_BIT, PAL_FRAME_BYTES, VideoStandard};
+use super::{DvFrame, DSF_BYTE_OFFSET, DSF_PAL_BIT, VideoStandard};
 
 pub const DIF_BLOCK_BYTES: usize = 80;
 pub const DIF_BLOCKS_PER_SEQUENCE: usize = 150;
@@ -106,7 +106,7 @@ pub fn fixture_clip() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dv::{DSF_BYTE_OFFSET, DSF_PAL_BIT, NTSC_FRAME_BYTES, VideoStandard};
+    use crate::dv::{NTSC_FRAME_BYTES, PAL_FRAME_BYTES};
 
     #[test]
     fn geometry_constants_match_a_pal_frame() {
