@@ -62,11 +62,15 @@ fn start_preview(on_frame: Channel, state: tauri::State<'_, PreviewState>) -> Re
         while let Some(jpeg) = controller.next_jpeg() {
             if on_frame.send(InvokeResponseBody::Raw(jpeg)).is_err() {
                 // The webview went away; stop producing.
-                controller.stop();
                 break;
             }
             thread::sleep(FRAME_INTERVAL);
         }
+        // Every exit — webview teardown or an exhausted source (e.g. the
+        // firewire adapter's no-signal timeout) — must flip the flag, or the
+        // preview stays "running" with no producer thread and Start can never
+        // respawn it.
+        controller.stop();
     });
     Ok(())
 }
