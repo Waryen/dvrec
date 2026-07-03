@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -6,13 +7,40 @@ use tauri::ipc::{Channel, InvokeResponseBody};
 pub mod dv;
 
 use dv::preview::PreviewController;
+use dv::sources::{SourceRegistry, SourcesSnapshot};
 
 /// Interval between PAL preview frames (~25 fps).
 const FRAME_INTERVAL: Duration = Duration::from_millis(40);
 
-/// Holds the preview controller, if a DV source is available in this build.
+/// Holds the preview controller; its source slot is filled by selecting a
+/// source through the registry.
 struct PreviewState {
-    controller: Option<PreviewController>,
+    controller: PreviewController,
+}
+
+/// Holds the source registry behind the scan/select commands.
+struct SourcesState(Mutex<SourceRegistry>);
+
+/// Rescans for DV sources and returns the detected list plus the active
+/// selection (the registry reconciles both — see `SourceRegistry::scan`).
+#[tauri::command]
+fn scan_dv_sources(state: tauri::State<'_, SourcesState>) -> SourcesSnapshot {
+    state.0.lock().expect("source registry poisoned").scan()
+}
+
+/// Makes the source with the given id active; a running preview switches to
+/// it on the next frame.
+#[tauri::command]
+fn select_dv_source(
+    id: String,
+    state: tauri::State<'_, SourcesState>,
+) -> Result<SourcesSnapshot, String> {
+    state
+        .0
+        .lock()
+        .expect("source registry poisoned")
+        .select(&id)
+        .map_err(|error| error.to_string())
 }
 
 /// Starts preview: streams JPEG frames to the UI over `on_frame` at PAL rate
@@ -23,10 +51,10 @@ fn start_preview(
     on_frame: Channel,
     state: tauri::State<'_, PreviewState>,
 ) -> Result<(), String> {
-    let controller = state
-        .controller
-        .clone()
-        .ok_or("no DV source in this build (rebuild with --features mock-source)")?;
+    let controller = state.controller.clone();
+    if !controller.has_source() {
+        return Err("no DV source selected — scan for sources and select one".into());
+    }
 
     if controller.is_running() {
         return Ok(());
@@ -49,9 +77,7 @@ fn start_preview(
 /// Stops preview; the streaming thread observes the flag and tears down.
 #[tauri::command]
 fn stop_preview(state: tauri::State<'_, PreviewState>) {
-    if let Some(controller) = &state.controller {
-        controller.stop();
-    }
+    state.controller.stop();
 }
 
 /// Identity of the running application, surfaced to the frontend over IPC.
@@ -76,18 +102,21 @@ fn get_app_info() -> AppInfo {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // A DV source (and thus preview) is only available in a mock-source build
-    // until the real Firewire adapter lands (#2 remainder).
-    #[cfg(feature = "mock-source")]
-    let controller = Some(dv::preview::mock_controller());
-    #[cfg(not(feature = "mock-source"))]
-    let controller: Option<PreviewController> = None;
+    let controller = PreviewController::new(Box::new(dv::decoder::MinimalDvDecoder));
+    // Detect sources once at startup so the UI opens with the catalog's truth;
+    // what the catalog contains is the build's concern (mock fixture with
+    // `--features mock-source`, nothing until the real adapter lands).
+    let mut registry = SourceRegistry::new(Box::new(dv::provider::DvSourceProvider), controller.clone());
+    registry.scan();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(PreviewState { controller })
+        .manage(SourcesState(Mutex::new(registry)))
         .invoke_handler(tauri::generate_handler![
             get_app_info,
+            scan_dv_sources,
+            select_dv_source,
             start_preview,
             stop_preview
         ])

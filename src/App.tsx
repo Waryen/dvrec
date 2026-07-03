@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import PreviewPanel from "./PreviewPanel";
+import SourcePanel from "./SourcePanel";
 import "./App.css";
 
 interface AppInfo {
@@ -22,7 +23,10 @@ function App() {
     <main className="container">
       <h1>dvrec</h1>
       <p>Mini DV / DV video cassette digitization</p>
-      <PreviewPanel />
+      <div className="workspace">
+        <SourcePanel />
+        <PreviewPanel />
+      </div>
       <footer className="app-info">
         {error
           ? `Failed to load app info: ${error}`
