@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import PreviewPanel from "./PreviewPanel";
 import SourcePanel from "./SourcePanel";
+import TransportPanel from "./TransportPanel";
 import "./App.css";
 
 interface AppInfo {
@@ -25,7 +26,10 @@ function App() {
       <p>Mini DV / DV video cassette digitization</p>
       <div className="workspace">
         <SourcePanel />
-        <PreviewPanel />
+        <div className="preview-column">
+          <PreviewPanel />
+          <TransportPanel />
+        </div>
       </div>
       <footer className="app-info">
         {error

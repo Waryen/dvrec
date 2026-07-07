@@ -187,13 +187,53 @@ pub enum DvSignal {
     NoSignal,
 }
 
-/// The backend abstraction over a connected DV device: it emits raw DV frames.
-/// (Transport control and cassette metadata are out of scope for issue #3.)
+/// A tape-transport command a DV deck accepts over AV/C (issue #7): the five
+/// buttons that drive the cassette mechanism. Deserializes from the UI as
+/// `"play"` / `"pause"` / `"stop"` / `"fastForward"` / `"rewind"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TransportCommand {
+    Play,
+    Pause,
+    Stop,
+    FastForward,
+    Rewind,
+}
+
+/// The transport state a source reports, so the UI can reflect what the tape
+/// is doing and disable nonsensical actions. Serializes as `"playing"` /
+/// `"paused"` / `"stopped"` / `"fastForwarding"` / `"rewinding"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TransportState {
+    Playing,
+    Paused,
+    Stopped,
+    FastForwarding,
+    Rewinding,
+}
+
+/// The backend abstraction over a connected DV device: it emits raw DV frames
+/// and accepts AV/C transport commands (ADR-0002 — streaming and transport
+/// share one port because they are the same physical deck sharing one
+/// lifetime). Cassette metadata (issue #11) is still out of scope.
 pub trait DvSource {
     /// Polls the source for its next frame; a source never "ends" — it either
     /// yields a frame or reports that the signal is currently lost. A source
     /// that disappears entirely is handled above, by the registry's rescan.
     fn next_signal(&mut self) -> DvSignal;
+
+    /// Drives the tape transport (issue #7). The default is a no-op, for
+    /// sources that do not model a moving tape — the pre-decoded Firewire spike
+    /// adapter drives its capture graph, not AV/C, so its real deck control is
+    /// a documented on-rig follow-up.
+    fn transport(&mut self, _command: TransportCommand) {}
+
+    /// The source's current transport state, reflected in the UI. Defaults to
+    /// [`TransportState::Stopped`] for sources that do not model transport.
+    fn transport_state(&self) -> TransportState {
+        TransportState::Stopped
+    }
 }
 
 /// Identity of an enumerable DV source, as shown in the UI's source list.

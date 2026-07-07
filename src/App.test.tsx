@@ -12,17 +12,23 @@ describe("App shell", () => {
     invokeMock.mockReset();
     // The shell hosts panels with their own IPC traffic; answer each command
     // with its own shape.
-    invokeMock.mockImplementation((command: unknown) =>
-      command === "get_app_info"
-        ? Promise.resolve({ name: "dvrec", version: "0.1.0" })
-        : Promise.resolve({ sources: [], activeId: null }),
-    );
+    invokeMock.mockImplementation((command: unknown) => {
+      switch (command) {
+        case "get_app_info":
+          return Promise.resolve({ name: "dvrec", version: "0.1.0" });
+        case "transport_state":
+          return Promise.resolve("stopped");
+        default:
+          return Promise.resolve({ sources: [], activeId: null });
+      }
+    });
   });
 
-  it("hosts the source panel next to the preview", async () => {
+  it("hosts the source, preview and transport panels", async () => {
     render(<App />);
     expect(await screen.findByText("SOURCE")).toBeInTheDocument();
     expect(screen.getByText("LIVE PREVIEW")).toBeInTheDocument();
+    expect(screen.getByText("TAPE POSITION")).toBeInTheDocument();
   });
 
   it("renders the app name and version returned from the backend", async () => {
