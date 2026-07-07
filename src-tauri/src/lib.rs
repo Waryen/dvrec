@@ -8,6 +8,7 @@ pub mod dv;
 
 use dv::preview::{run_preview_stream, ChannelClosed, PreviewController, StreamMessage};
 use dv::sources::{SourceRegistry, SourcesSnapshot};
+use dv::{TransportCommand, TransportState};
 
 /// Holds the preview controller; its source slot is filled by selecting a
 /// source through the registry.
@@ -93,6 +94,28 @@ fn stop_preview(state: tauri::State<'_, PreviewState>) {
     state.controller.stop();
 }
 
+/// Drives the active source's tape transport — play, pause, stop, fast-forward,
+/// rewind (issue #7) — and returns the resulting transport state so the UI can
+/// reflect it. Errors when no source is selected. Works independently of
+/// preview: the command acts on the selected source, streaming or not.
+#[tauri::command]
+fn transport_command(
+    command: TransportCommand,
+    state: tauri::State<'_, PreviewState>,
+) -> Result<TransportState, String> {
+    state
+        .controller
+        .transport(command)
+        .ok_or_else(|| "no DV source selected — scan for sources and select one".into())
+}
+
+/// Reports the active source's current transport state (`None` when no source
+/// is selected), so the UI can render the right control states on load.
+#[tauri::command]
+fn transport_state(state: tauri::State<'_, PreviewState>) -> Option<TransportState> {
+    state.controller.transport_state()
+}
+
 /// Identity of the running application, surfaced to the frontend over IPC.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct AppInfo {
@@ -135,7 +158,9 @@ pub fn run() {
             scan_dv_sources,
             select_dv_source,
             start_preview,
-            stop_preview
+            stop_preview,
+            transport_command,
+            transport_state
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

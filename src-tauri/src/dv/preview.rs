@@ -16,7 +16,7 @@ use serde::Serialize;
 use super::audio::{AudioFrame, DvAudioDecoder};
 use super::decoder::RgbImage;
 use super::pacing::FramePacer;
-use super::{DvDecoder, DvSignal, DvSource, VideoStandard};
+use super::{DvDecoder, DvSignal, DvSource, TransportCommand, TransportState, VideoStandard};
 
 /// Encodes a decoded frame as JPEG bytes for the preview stream.
 pub fn encode_jpeg(image: &RgbImage) -> Vec<u8> {
@@ -176,6 +176,24 @@ impl PreviewController {
     pub fn has_source(&self) -> bool {
         let pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
         pipeline.source.is_some()
+    }
+
+    /// Drives the active source's tape transport (issue #7) and returns the
+    /// resulting state, or `None` when no source is selected. Transport works
+    /// whether or not the preview is streaming — it acts on the source, which
+    /// lives in the pipeline from the moment it is selected.
+    pub fn transport(&self, command: TransportCommand) -> Option<TransportState> {
+        let mut pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
+        let source = pipeline.source.as_mut()?;
+        source.transport(command);
+        Some(source.transport_state())
+    }
+
+    /// The active source's current transport state, or `None` when no source
+    /// is selected.
+    pub fn transport_state(&self) -> Option<TransportState> {
+        let pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
+        pipeline.source.as_ref().map(|source| source.transport_state())
     }
 
     /// Polls the pipeline for the ticket's next event: a decoded frame,
@@ -408,6 +426,50 @@ mod tests {
 
         controller.release(&fresh);
         assert!(!controller.is_running());
+    }
+
+    #[test]
+    fn has_no_transport_state_without_a_source() {
+        let controller = new_controller();
+
+        assert_eq!(controller.transport_state(), None);
+        assert_eq!(
+            controller.transport(TransportCommand::Play),
+            None,
+            "there is no deck to drive until a source is selected",
+        );
+    }
+
+    #[test]
+    fn forwards_transport_commands_to_the_active_source() {
+        let controller = controller();
+
+        assert_eq!(
+            controller.transport_state(),
+            Some(TransportState::Playing),
+            "a selected source reports its live transport state",
+        );
+        assert_eq!(
+            controller.transport(TransportCommand::Pause),
+            Some(TransportState::Paused),
+            "a command returns the source's resulting state",
+        );
+        assert_eq!(controller.transport_state(), Some(TransportState::Paused));
+    }
+
+    #[test]
+    fn stopping_the_transport_shows_no_signal_in_the_stream() {
+        let controller = controller_with(source_of([200, 40, 40]));
+        let ticket = controller.begin().expect("preview begins");
+        assert_close(frame_pixel(controller.next_event(&ticket)), [200, 40, 40]);
+
+        controller.transport(TransportCommand::Stop);
+
+        assert_eq!(
+            controller.next_event(&ticket),
+            PreviewEvent::NoSignal,
+            "a stopped deck feeds signal loss into the running preview",
+        );
     }
 
     #[test]
