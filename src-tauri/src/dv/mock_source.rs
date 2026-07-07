@@ -2,52 +2,111 @@
 //! whole capture pipeline runs in dev/CI with no Firewire card (ADR-0002).
 
 use super::synth::{GAP_MAGIC, HEADER_SECTION_ID, PAYLOAD_MAGIC_RANGE};
-use super::{DvFrame, DvSignal, DvSource, VideoStandard};
+use super::{DvFrame, DvSignal, DvSource, TransportCommand, TransportState, VideoStandard};
+
+/// Frames the tape jumps per poll while fast-forwarding / rewinding — faster
+/// than play's one-frame step, so the picture visibly races (best-effort
+/// read-position jumps, the file mock's documented stand-in for a spinning
+/// reel; ADR-0002).
+const SHUTTLE_FRAMES_PER_POLL: usize = 3;
 
 /// Replays a `.dv` byte clip as a `DvSource`, slicing it into frames of the
-/// standard the clip's first header block declares (PAL or NTSC).
+/// standard the clip's first header block declares (PAL or NTSC). It also
+/// simulates the tape transport (issue #7) so the AV/C controls are testable
+/// with no deck: play advances, pause freezes the current frame, stop parks
+/// the deck (no signal), and fast-forward / rewind shuttle the read position.
 pub struct MockDvSource {
     clip: Vec<u8>,
-    cursor: usize,
+    /// Index of the next frame `play` will yield.
+    next: usize,
+    /// Index of the frame most recently shown — what `pause` freezes on.
+    showing: usize,
     standard: VideoStandard,
+    transport: TransportState,
 }
 
 impl MockDvSource {
     /// Builds a mock source over an in-memory `.dv` clip. The clip declares
     /// its standard in its DIF-sequence-flag, as real DV does; a clip too
-    /// short to say defaults to PAL (it can only ever report signal loss).
+    /// short to say defaults to PAL (it can only ever report signal loss). The
+    /// deck starts *playing*, so a selected source previews its footage
+    /// immediately, as it did before transport control existed.
     pub fn from_bytes(clip: Vec<u8>) -> Self {
         let standard = VideoStandard::from_dsf(&clip).unwrap_or(VideoStandard::Pal);
         MockDvSource {
             clip,
-            cursor: 0,
+            next: 0,
+            showing: 0,
             standard,
+            transport: TransportState::Playing,
         }
+    }
+
+    /// Number of whole frames the clip holds (a trailing partial frame is
+    /// dropped, as it was before).
+    fn frame_count(&self) -> usize {
+        self.clip.len() / self.standard.frame_bytes()
+    }
+
+    /// The signal at frame `index`: its bytes, unless the slot is a GAP-tagged
+    /// dropout, which reads as signal loss.
+    fn frame_at(&self, index: usize) -> DvSignal {
+        let frame_bytes = self.standard.frame_bytes();
+        let bytes = &self.clip[index * frame_bytes..][..frame_bytes];
+        if bytes[0] == HEADER_SECTION_ID && bytes[PAYLOAD_MAGIC_RANGE] == GAP_MAGIC {
+            return DvSignal::NoSignal;
+        }
+        DvSignal::Frame(DvFrame::new(bytes.to_vec()))
+    }
+
+    /// Parks the read head on `index`: it is the frame now showing, and the
+    /// one `play` resumes from.
+    fn park_on(&mut self, index: usize) -> DvSignal {
+        let count = self.frame_count();
+        self.showing = index;
+        self.next = (index + 1) % count;
+        self.frame_at(index)
     }
 }
 
 impl DvSource for MockDvSource {
     fn next_signal(&mut self) -> DvSignal {
-        let frame_bytes = self.standard.frame_bytes();
         // A clip without one complete frame models a source with no tape:
-        // signal stays lost on every poll.
-        if self.clip.len() < frame_bytes {
+        // signal stays lost on every poll, whatever the transport is doing.
+        if self.frame_count() == 0 {
             return DvSignal::NoSignal;
         }
-        // Replay: wrap to the start once the last complete frame is consumed,
-        // dropping any trailing partial frame.
-        if self.cursor + frame_bytes > self.clip.len() {
-            self.cursor = 0;
+        let count = self.frame_count();
+        match self.transport {
+            // A parked deck offers no picture, like a stopped tape.
+            TransportState::Stopped => DvSignal::NoSignal,
+            // Freeze: re-show the current frame without advancing.
+            TransportState::Paused => self.frame_at(self.showing),
+            // Play one frame, then loop for continuous preview.
+            TransportState::Playing => self.park_on(self.next),
+            // Shuttle forward, clamped at the last frame (end of tape).
+            TransportState::FastForwarding => {
+                self.park_on((self.showing + SHUTTLE_FRAMES_PER_POLL).min(count - 1))
+            }
+            // Shuttle back, clamped at the first frame (start of tape).
+            TransportState::Rewinding => {
+                self.park_on(self.showing.saturating_sub(SHUTTLE_FRAMES_PER_POLL))
+            }
         }
-        let end = self.cursor + frame_bytes;
-        let bytes = &self.clip[self.cursor..end];
-        self.cursor = end;
-        // A GAP-tagged slot is a scripted dropout: that stretch of tape
-        // carries no usable signal.
-        if bytes[0] == HEADER_SECTION_ID && bytes[PAYLOAD_MAGIC_RANGE] == GAP_MAGIC {
-            return DvSignal::NoSignal;
-        }
-        DvSignal::Frame(DvFrame::new(bytes.to_vec()))
+    }
+
+    fn transport(&mut self, command: TransportCommand) {
+        self.transport = match command {
+            TransportCommand::Play => TransportState::Playing,
+            TransportCommand::Pause => TransportState::Paused,
+            TransportCommand::Stop => TransportState::Stopped,
+            TransportCommand::FastForward => TransportState::FastForwarding,
+            TransportCommand::Rewind => TransportState::Rewinding,
+        };
+    }
+
+    fn transport_state(&self) -> TransportState {
+        self.transport
     }
 }
 
@@ -147,5 +206,127 @@ mod tests {
             assert_eq!(source.next_signal(), DvSignal::NoSignal);
             assert_eq!(source.next_signal(), DvSignal::NoSignal);
         }
+    }
+
+    /// A five-frame PAL clip with a distinct color per frame, for exercising
+    /// where the transport parks the read head.
+    fn five_frame_source() -> MockDvSource {
+        let clip = synth::clip(
+            VideoStandard::Pal,
+            &[[0, 0, 0], [1, 1, 1], [2, 2, 2], [3, 3, 3], [4, 4, 4]],
+        );
+        MockDvSource::from_bytes(clip)
+    }
+
+    #[test]
+    fn a_fresh_source_starts_playing() {
+        let source = five_frame_source();
+
+        assert_eq!(
+            source.transport_state(),
+            TransportState::Playing,
+            "a selected source previews immediately, so it starts playing",
+        );
+    }
+
+    #[test]
+    fn stop_parks_the_deck_and_reports_no_signal() {
+        let mut source = five_frame_source();
+
+        source.transport(TransportCommand::Stop);
+
+        assert_eq!(source.transport_state(), TransportState::Stopped);
+        assert_eq!(
+            source.next_signal(),
+            DvSignal::NoSignal,
+            "a stopped deck offers no picture",
+        );
+    }
+
+    #[test]
+    fn pause_freezes_the_current_frame_then_play_resumes() {
+        let mut source = five_frame_source();
+
+        assert_eq!(frame_color(source.next_signal()), [0, 0, 0]);
+        assert_eq!(frame_color(source.next_signal()), [1, 1, 1]);
+
+        source.transport(TransportCommand::Pause);
+        assert_eq!(source.transport_state(), TransportState::Paused);
+        assert_eq!(
+            frame_color(source.next_signal()),
+            [1, 1, 1],
+            "pause freezes the frame it was showing",
+        );
+        assert_eq!(
+            frame_color(source.next_signal()),
+            [1, 1, 1],
+            "a held pause keeps showing the same still",
+        );
+
+        source.transport(TransportCommand::Play);
+        assert_eq!(
+            frame_color(source.next_signal()),
+            [2, 2, 2],
+            "play resumes from where the tape was paused",
+        );
+    }
+
+    #[test]
+    fn fast_forward_shuttles_the_read_position_forward() {
+        let mut source = five_frame_source();
+        assert_eq!(frame_color(source.next_signal()), [0, 0, 0]);
+
+        source.transport(TransportCommand::FastForward);
+
+        assert_eq!(source.transport_state(), TransportState::FastForwarding);
+        assert_eq!(
+            frame_color(source.next_signal()),
+            [3, 3, 3],
+            "fast-forward jumps ahead by more than one frame",
+        );
+        assert_eq!(
+            frame_color(source.next_signal()),
+            [4, 4, 4],
+            "fast-forward clamps at the last frame (end of tape)",
+        );
+    }
+
+    #[test]
+    fn rewind_shuttles_the_read_position_back() {
+        let mut source = five_frame_source();
+        // Play up to the last frame so there is tape to wind back through.
+        for _ in 0..5 {
+            source.next_signal();
+        }
+        source.transport(TransportCommand::Play);
+        assert_eq!(frame_color(source.next_signal()), [0, 0, 0]);
+        source.transport(TransportCommand::FastForward);
+        assert_eq!(frame_color(source.next_signal()), [3, 3, 3]);
+
+        source.transport(TransportCommand::Rewind);
+
+        assert_eq!(source.transport_state(), TransportState::Rewinding);
+        assert_eq!(
+            frame_color(source.next_signal()),
+            [0, 0, 0],
+            "rewind jumps back toward the start, clamped at the first frame",
+        );
+    }
+
+    #[test]
+    fn play_after_stop_resumes_from_the_parked_position() {
+        let mut source = five_frame_source();
+        assert_eq!(frame_color(source.next_signal()), [0, 0, 0]);
+        assert_eq!(frame_color(source.next_signal()), [1, 1, 1]);
+
+        source.transport(TransportCommand::Stop);
+        assert_eq!(source.next_signal(), DvSignal::NoSignal);
+
+        source.transport(TransportCommand::Play);
+        assert_eq!(
+            frame_color(source.next_signal()),
+            [2, 2, 2],
+            "stop parks the tape; play continues from there, it does not rewind",
+        );
     }
 }
