@@ -20,7 +20,13 @@
 //! byte 3     : DSF flag byte — bit 7 set for 625/50 (PAL), clear for NTSC
 //! bytes 4..7 : SYNTH_MAGIC ("SYN") or GAP_MAGIC ("GAP", a dropout frame)
 //! bytes 7..10: R, G, B      (the frame's solid color; SYN frames only)
+//! bytes 10..12: audio-tone frequency, u16-LE Hz (SYN frames; 0 = silence)
+//! byte 12    : audio-tone amplitude, u8 linear (SYN frames; 0 = silence)
 //! ```
+//!
+//! Real DV interleaves ~1/25 s (PAL) of PCM audio through a frame's DIF blocks;
+//! the synthetic subset stands in for it with a compact per-frame tone
+//! descriptor that [`crate::dv::audio`] renders to PCM, keeping fixtures tiny.
 //!
 //! [`crate::dv::decoder`] and `MockDvSource`'s gap detection are the matched
 //! readers of this layout.
@@ -44,6 +50,28 @@ pub const GAP_MAGIC: [u8; 3] = *b"GAP";
 /// Where the payload magic and color sit in sequence 0's header block.
 pub const PAYLOAD_MAGIC_RANGE: Range<usize> = 4..7;
 pub const PAYLOAD_COLOR_RANGE: Range<usize> = 7..10;
+/// Where a SYN frame's audio-tone descriptor sits, after the color: a sine
+/// frequency (u16-LE Hz) and a linear amplitude (u8). The matched reader is
+/// [`read_tone`], rendered to PCM by [`crate::dv::audio`] — the audio-side
+/// mirror of the color, whose reader is [`crate::dv::decoder`].
+pub const PAYLOAD_TONE_FREQ_RANGE: Range<usize> = 10..12;
+pub const PAYLOAD_TONE_AMP_OFFSET: usize = 12;
+
+/// The audio a synthetic frame carries: a single sine tone. A zero frequency
+/// or amplitude is silence — the tone a plain [`encode_frame`] carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SynthTone {
+    pub freq_hz: u16,
+    pub amplitude: u8,
+}
+
+impl SynthTone {
+    /// Silence: what a frame with no audio carries.
+    pub const SILENT: SynthTone = SynthTone {
+        freq_hz: 0,
+        amplitude: 0,
+    };
+}
 
 const SEQUENCE_BYTES: usize = DIF_BLOCKS_PER_SEQUENCE * DIF_BLOCK_BYTES;
 
@@ -62,12 +90,45 @@ fn frame_skeleton(standard: VideoStandard) -> Vec<u8> {
     bytes
 }
 
-/// Encodes one synthetic DV frame filled with a single solid color.
+/// Encodes one synthetic DV frame filled with a single solid color and no
+/// audio (silence). See [`encode_frame_with_audio`] to give the frame a tone.
 pub fn encode_frame(standard: VideoStandard, color: [u8; 3]) -> DvFrame {
+    encode_frame_with_audio(standard, color, SynthTone::SILENT)
+}
+
+/// Encodes one synthetic DV frame with a solid color and a per-frame audio
+/// tone, as the fixture carries so the preview has something to play.
+pub fn encode_frame_with_audio(
+    standard: VideoStandard,
+    color: [u8; 3],
+    tone: SynthTone,
+) -> DvFrame {
     let mut bytes = frame_skeleton(standard);
     bytes[PAYLOAD_MAGIC_RANGE].copy_from_slice(&SYNTH_MAGIC);
     bytes[PAYLOAD_COLOR_RANGE].copy_from_slice(&color);
+    bytes[PAYLOAD_TONE_FREQ_RANGE].copy_from_slice(&tone.freq_hz.to_le_bytes());
+    bytes[PAYLOAD_TONE_AMP_OFFSET] = tone.amplitude;
     DvFrame::new(bytes)
+}
+
+/// Reads the audio tone a synthetic frame carries, or `None` when the frame
+/// declares no synthetic tone — a dropout, a pre-decoded envelope, or raw DV.
+/// A synthetic frame with a zero descriptor reads as [`SynthTone::SILENT`].
+pub fn read_tone(frame: &[u8]) -> Option<SynthTone> {
+    if frame.len() <= PAYLOAD_TONE_AMP_OFFSET
+        || frame[0] != HEADER_SECTION_ID
+        || frame[PAYLOAD_MAGIC_RANGE] != SYNTH_MAGIC
+    {
+        return None;
+    }
+    let freq_hz = u16::from_le_bytes([
+        frame[PAYLOAD_TONE_FREQ_RANGE.start],
+        frame[PAYLOAD_TONE_FREQ_RANGE.start + 1],
+    ]);
+    Some(SynthTone {
+        freq_hz,
+        amplitude: frame[PAYLOAD_TONE_AMP_OFFSET],
+    })
 }
 
 /// Encodes one synthetic dropout frame: a frame slot with no usable signal
@@ -90,7 +151,15 @@ pub const FIXTURE_FRAMES: [[u8; 3]; 6] = [
     [0x80, 0x28, 0xC8], // violet
 ];
 
-/// Concatenates encoded frames into a `.dv` byte clip.
+/// The tone each fixture frame carries, so the preview's audio audibly tracks
+/// the color animation on the real rig. Every frequency is a whole multiple of
+/// the PAL frame rate (25 Hz), so each frame holds an integer number of cycles
+/// and the tones meet click-free where frames join.
+pub const FIXTURE_TONES_HZ: [u16; 6] = [300, 350, 400, 450, 500, 550];
+/// Amplitude of the fixture tones (linear, below full scale for headroom).
+pub const FIXTURE_TONE_AMPLITUDE: u8 = 180;
+
+/// Concatenates encoded (silent-audio) frames into a `.dv` byte clip.
 pub fn clip(standard: VideoStandard, colors: &[[u8; 3]]) -> Vec<u8> {
     colors
         .iter()
@@ -98,9 +167,25 @@ pub fn clip(standard: VideoStandard, colors: &[[u8; 3]]) -> Vec<u8> {
         .collect()
 }
 
-/// Builds the bundled fixture clip from [`FIXTURE_FRAMES`].
+/// Builds the bundled fixture clip: each [`FIXTURE_FRAMES`] color paired with
+/// its [`FIXTURE_TONES_HZ`] tone, so the fixture carries both video and audio.
 pub fn fixture_clip() -> Vec<u8> {
-    clip(VideoStandard::Pal, &FIXTURE_FRAMES)
+    FIXTURE_FRAMES
+        .iter()
+        .zip(FIXTURE_TONES_HZ)
+        .flat_map(|(&color, freq_hz)| {
+            encode_frame_with_audio(
+                VideoStandard::Pal,
+                color,
+                SynthTone {
+                    freq_hz,
+                    amplitude: FIXTURE_TONE_AMPLITUDE,
+                },
+            )
+            .as_bytes()
+            .to_vec()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -167,6 +252,65 @@ mod tests {
 
         assert_eq!(&bytes[PAYLOAD_MAGIC_RANGE], &SYNTH_MAGIC);
         assert_eq!(&bytes[PAYLOAD_COLOR_RANGE], &[1, 2, 3]);
+    }
+
+    #[test]
+    fn a_plain_frame_carries_silent_audio() {
+        let frame = encode_frame(VideoStandard::Pal, [1, 2, 3]);
+
+        assert_eq!(
+            read_tone(frame.as_bytes()),
+            Some(SynthTone::SILENT),
+            "a frame encoded without audio declares a silent tone",
+        );
+    }
+
+    #[test]
+    fn a_frame_round_trips_its_audio_tone_alongside_its_color() {
+        let tone = SynthTone {
+            freq_hz: 440,
+            amplitude: 200,
+        };
+        let frame = encode_frame_with_audio(VideoStandard::Pal, [1, 2, 3], tone);
+
+        assert_eq!(
+            &frame.as_bytes()[PAYLOAD_COLOR_RANGE],
+            &[1, 2, 3],
+            "the tone must not disturb the color it sits beside",
+        );
+        assert_eq!(read_tone(frame.as_bytes()), Some(tone));
+    }
+
+    #[test]
+    fn non_synthetic_frames_declare_no_tone() {
+        assert_eq!(
+            read_tone(encode_dropout(VideoStandard::Pal).as_bytes()),
+            None,
+            "a dropout frame carries no audio tone",
+        );
+        assert_eq!(read_tone(&[0u8; 4]), None, "a stub too short declares nothing");
+    }
+
+    #[test]
+    fn fixture_frames_each_carry_their_distinct_tone() {
+        let clip = fixture_clip();
+
+        for (n, &freq_hz) in FIXTURE_TONES_HZ.iter().enumerate() {
+            let frame = &clip[n * PAL_FRAME_BYTES..(n + 1) * PAL_FRAME_BYTES];
+            assert_eq!(
+                read_tone(frame),
+                Some(SynthTone {
+                    freq_hz,
+                    amplitude: FIXTURE_TONE_AMPLITUDE,
+                }),
+                "fixture frame {n} must carry its scripted tone",
+            );
+            assert_eq!(
+                freq_hz % 25,
+                0,
+                "fixture tone {n} must be a whole multiple of the 25 Hz frame rate",
+            );
+        }
     }
 
     #[test]

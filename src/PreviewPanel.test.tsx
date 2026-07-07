@@ -14,10 +14,12 @@ const { invokeMock, MockChannel } = vi.hoisted(() => {
   }
   return { invokeMock: vi.fn(), MockChannel };
 });
-// startPreview creates the frame channel first, then the status channel.
+// startPreview creates the frame channel first, then status, then audio.
 const frameChannel = () =>
-  MockChannel.instances[MockChannel.instances.length - 2];
+  MockChannel.instances[MockChannel.instances.length - 3];
 const statusChannel = () =>
+  MockChannel.instances[MockChannel.instances.length - 2];
+const audioChannel = () =>
   MockChannel.instances[MockChannel.instances.length - 1];
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -39,6 +41,17 @@ function pushFrame() {
 function pushStatus(status: unknown) {
   act(() => {
     statusChannel().onmessage(status);
+  });
+}
+
+// Interleaved stereo i16 PCM (L, R, …) whose per-channel peaks the meters read.
+function pcm(left: number, right: number): ArrayBuffer {
+  return new Int16Array([left, right, -left, -right]).buffer;
+}
+
+function pushAudio(buffer: ArrayBuffer) {
+  act(() => {
+    audioChannel().onmessage(buffer);
   });
 }
 
@@ -207,6 +220,65 @@ describe("Preview panel", () => {
       await screen.findByRole("img", { name: /live preview/i }),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /stop preview/i })).toBeEnabled();
+  });
+
+  it("opens an audio channel and drives the L/R meters from received PCM", async () => {
+    render(<PreviewPanel />);
+
+    await startStreaming();
+
+    // start_preview is invoked with an audio channel alongside frame + status.
+    expect(invokeMock).toHaveBeenCalledWith(
+      "start_preview",
+      expect.objectContaining({ onAudio: expect.any(MockChannel) }),
+    );
+
+    // A PCM chunk peaking at half-scale left, quarter-scale right.
+    pushAudio(pcm(16384, 8192));
+
+    expect(
+      screen.getByRole("meter", { name: /L audio level/i }),
+    ).toHaveAttribute("aria-valuenow", "50");
+    expect(
+      screen.getByRole("meter", { name: /R audio level/i }),
+    ).toHaveAttribute("aria-valuenow", "25");
+  });
+
+  it("falls the meters back to zero when the signal is lost", async () => {
+    render(<PreviewPanel />);
+    await startStreaming();
+    pushAudio(pcm(32767, 32767));
+    expect(
+      screen.getByRole("meter", { name: /L audio level/i }),
+    ).toHaveAttribute("aria-valuenow", "100");
+
+    pushStatus({ state: "noSignal" });
+
+    expect(
+      screen.getByRole("meter", { name: /L audio level/i }),
+    ).toHaveAttribute("aria-valuenow", "0");
+    expect(
+      screen.getByRole("meter", { name: /R audio level/i }),
+    ).toHaveAttribute("aria-valuenow", "0");
+  });
+
+  it("toggles the mute control", async () => {
+    render(<PreviewPanel />);
+
+    const mute = screen.getByRole("button", { name: /mute/i });
+    expect(mute).toHaveAttribute("aria-pressed", "false");
+
+    fireEvent.click(mute);
+
+    const unmute = screen.getByRole("button", { name: /unmute/i });
+    expect(unmute).toHaveAttribute("aria-pressed", "true");
+
+    fireEvent.click(unmute);
+
+    expect(screen.getByRole("button", { name: /^mute$/i })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
   });
 
   it("revokes the active frame's blob URL on unmount", async () => {

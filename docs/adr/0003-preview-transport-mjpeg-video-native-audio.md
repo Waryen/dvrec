@@ -2,8 +2,14 @@
 
 > **Superseded in part by [ADR-0005](0005-preview-frames-over-ipc-channel.md):** the MJPEG /
 > custom-async-URI *video transport* below is not achievable on Tauri 2.11 (its scheme responder
-> delivers a single finite body). Video now ships as JPEG frames over an IPC Channel. The intent
-> here — raw pixels off the wire, native audio, real-time pacing — still holds.
+> delivers a single finite body). Video now ships as JPEG frames over an IPC Channel.
+>
+> **Superseded in part by [ADR-0007](0007-preview-audio-pcm-over-ipc-web-audio.md):** the *native
+> WASAPI audio* below is replaced by PCM streamed over an IPC Channel and played in the webview via
+> Web Audio, with the meters and mute reading that PCM. Once ADR-0005 put video on the IPC loop, the
+> matching per-frame audio keeps A/V aligned by real-time pacing there too — and, unlike WASAPI, it
+> is testable against the mock and cross-platform. The intent here — raw pixels off the wire,
+> real-time pacing for A/V alignment — still holds.
 
 Decoded **video** reaches the UI as an **MJPEG stream over a custom Tauri async URI scheme**
 (`register_asynchronous_uri_scheme_protocol`) consumed by an `<img>`. This keeps the UI fully in

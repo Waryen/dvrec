@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use image::{codecs::jpeg::JpegEncoder, ExtendedColorType};
 use serde::Serialize;
 
+use super::audio::{AudioFrame, DvAudioDecoder};
 use super::decoder::RgbImage;
 use super::pacing::FramePacer;
 use super::{DvDecoder, DvSignal, DvSource, VideoStandard};
@@ -37,6 +38,7 @@ pub fn encode_jpeg(image: &RgbImage) -> Vec<u8> {
 struct Pipeline {
     source: Option<Box<dyn DvSource + Send>>,
     decoder: Box<dyn DvDecoder + Send>,
+    audio_decoder: Box<dyn DvAudioDecoder + Send>,
 }
 
 /// Admits the one streaming loop a [`PreviewController::begin`] call started.
@@ -52,10 +54,13 @@ pub struct PreviewTicket {
 #[derive(Debug, PartialEq)]
 pub enum PreviewEvent {
     /// The next preview frame, JPEG-encoded, plus the standard it was decoded
-    /// at (which fixes the pacing interval and the geometry the UI reports).
+    /// at (which fixes the pacing interval and the geometry the UI reports),
+    /// and the audio decoded from the same DV frame — a DV frame interleaves
+    /// its slice of audio with its video, so they travel together.
     Frame {
         jpeg: Vec<u8>,
         standard: VideoStandard,
+        audio: AudioFrame,
     },
     /// The source is present but currently carries no usable signal (no tape,
     /// stopped deck, dropout). The preview stays running and keeps polling.
@@ -103,14 +108,20 @@ pub struct PreviewController {
 
 impl PreviewController {
     /// Builds a controller with an empty source slot; frames only flow once a
-    /// source is selected via [`PreviewController::set_source`].
-    pub fn new(decoder: Box<dyn DvDecoder + Send>) -> Self {
+    /// source is selected via [`PreviewController::set_source`]. Video and
+    /// audio are decoded by their own seams (ADR-0002), both fed from the same
+    /// DV frame.
+    pub fn new(
+        decoder: Box<dyn DvDecoder + Send>,
+        audio_decoder: Box<dyn DvAudioDecoder + Send>,
+    ) -> Self {
         PreviewController {
             running: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicU64::new(0)),
             pipeline: Arc::new(Mutex::new(Pipeline {
                 source: None,
                 decoder,
+                audio_decoder,
             })),
         }
     }
@@ -181,6 +192,7 @@ impl PreviewController {
             DvSignal::NoSignal => PreviewEvent::NoSignal,
             DvSignal::Frame(frame) => {
                 let image = pipeline.decoder.decode(&frame);
+                let audio = pipeline.audio_decoder.decode(&frame);
                 // The decoded geometry outranks the raw byte length: it also
                 // classifies pre-decoded envelopes (Firewire spike), whose
                 // frame size matches no raw DV standard.
@@ -190,17 +202,20 @@ impl PreviewController {
                 PreviewEvent::Frame {
                     jpeg: encode_jpeg(&image),
                     standard,
+                    audio,
                 }
             }
         }
     }
 }
 
-/// What the streaming loop pushes to the UI: frame bytes on the frame
-/// channel, status transitions on the status channel.
+/// What the streaming loop pushes to the UI: JPEG bytes on the frame channel,
+/// interleaved-stereo PCM (little-endian i16) on the audio channel, and status
+/// transitions on the status channel.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamMessage {
     Frame(Vec<u8>),
+    Audio(Vec<u8>),
     Status(PreviewStatus),
 }
 
@@ -261,9 +276,20 @@ pub fn run_preview_stream(
                 // signal must not turn the loop into a busy spin.
                 sleep(pacer.delay_until_next(now()));
             }
-            PreviewEvent::Frame { jpeg, standard } => {
+            PreviewEvent::Frame {
+                jpeg,
+                standard,
+                audio,
+            } => {
                 pacer.set_interval(standard.frame_interval());
                 if emit(StreamMessage::Frame(jpeg)).is_err() {
+                    controller.release(ticket);
+                    return;
+                }
+                // The frame's audio rides alongside it, so the webview plays it
+                // paced by the same real-time loop the video is (ADR-0007) —
+                // A/V stay aligned without a shared clock.
+                if emit(StreamMessage::Audio(audio.to_le_bytes())).is_err() {
                     controller.release(ticket);
                     return;
                 }
@@ -277,6 +303,7 @@ pub fn run_preview_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dv::audio::{render_tone, MinimalDvAudioDecoder};
     use crate::dv::decoder::MinimalDvDecoder;
     use crate::dv::mock_source::MockDvSource;
     use crate::dv::test_support::{assert_close, source_of, top_left_pixel};
@@ -284,8 +311,15 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::time::{Duration, Instant};
 
+    fn new_controller() -> PreviewController {
+        PreviewController::new(
+            Box::new(MinimalDvDecoder),
+            Box::new(MinimalDvAudioDecoder),
+        )
+    }
+
     fn controller_with(source: Box<MockDvSource>) -> PreviewController {
-        let controller = PreviewController::new(Box::new(MinimalDvDecoder));
+        let controller = new_controller();
         controller.set_source(source);
         controller
     }
@@ -317,7 +351,7 @@ mod tests {
 
     #[test]
     fn is_stopped_without_a_source() {
-        let controller = PreviewController::new(Box::new(MinimalDvDecoder));
+        let controller = new_controller();
 
         assert!(!controller.has_source());
         let ticket = controller.begin().expect("begins even before a source exists");
@@ -466,7 +500,7 @@ mod tests {
                 crate::dv::DvSignal::Frame(crate::dv::DvFrame::new(self.0.clone()))
             }
         }
-        let controller = PreviewController::new(Box::new(MinimalDvDecoder));
+        let controller = new_controller();
         controller.set_source(Box::new(PredecodedSource(clip)));
         let ticket = controller.begin().expect("preview begins");
 
@@ -485,7 +519,7 @@ mod tests {
         let ticket = controller.begin().expect("preview begins");
 
         match controller.next_event(&ticket) {
-            PreviewEvent::Frame { jpeg, standard } => {
+            PreviewEvent::Frame { jpeg, standard, .. } => {
                 assert_eq!(standard, VideoStandard::Ntsc);
                 let decoded = image::load_from_memory(&jpeg).expect("valid JPEG");
                 assert_eq!(
@@ -496,6 +530,62 @@ mod tests {
             }
             other => panic!("expected a frame, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn each_frame_event_carries_the_frames_decoded_audio() {
+        let tone = synth::SynthTone {
+            freq_hz: 500,
+            amplitude: 200,
+        };
+        let clip = synth::encode_frame_with_audio(VideoStandard::Pal, [10, 20, 30], tone)
+            .as_bytes()
+            .to_vec();
+        let controller = controller_with(Box::new(MockDvSource::from_bytes(clip)));
+        let ticket = controller.begin().expect("preview begins");
+
+        match controller.next_event(&ticket) {
+            PreviewEvent::Frame { audio, .. } => {
+                assert_eq!(
+                    audio,
+                    render_tone(tone, VideoStandard::Pal.audio_samples_per_frame()),
+                    "the frame event carries the audio decoded from the same DV frame",
+                );
+                assert!(!audio.is_silent(), "a toned frame carries audible audio");
+            }
+            other => panic!("expected a frame, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_stream_emits_each_frames_audio_right_after_its_video() {
+        let tone = synth::SynthTone {
+            freq_hz: 500,
+            amplitude: 200,
+        };
+        let clip = synth::encode_frame_with_audio(VideoStandard::Pal, [10, 20, 30], tone)
+            .as_bytes()
+            .to_vec();
+        let controller = controller_with(Box::new(MockDvSource::from_bytes(clip)));
+        let ticket = controller.begin().expect("preview begins");
+
+        let messages = run_with_fake_clock(&controller, &ticket, 2);
+
+        let expected_pcm =
+            render_tone(tone, VideoStandard::Pal.audio_samples_per_frame()).to_le_bytes();
+        let kinds: Vec<&StreamMessage> = messages.iter().map(|(_, m)| m).collect();
+        let mut frames_with_audio = 0;
+        for pair in kinds.windows(2) {
+            if matches!(pair[0], StreamMessage::Frame(_)) {
+                frames_with_audio += 1;
+                assert_eq!(
+                    pair[1],
+                    &StreamMessage::Audio(expected_pcm.clone()),
+                    "each frame's audio must ride directly after its video, same tick",
+                );
+            }
+        }
+        assert_eq!(frames_with_audio, 2, "both frames must ship their audio");
     }
 
     #[test]
@@ -636,11 +726,15 @@ mod tests {
 
         let messages = run_with_fake_clock(&controller, &ticket, 2);
 
+        // The per-frame audio is asserted on its own (see the audio tests);
+        // here we watch the video/status transition sequence, so drop it and
+        // normalize frame bytes away.
         let sequence: Vec<StreamMessage> = messages
             .iter()
-            .map(|(_, message)| match message {
-                StreamMessage::Frame(_) => StreamMessage::Frame(Vec::new()),
-                status => status.clone(),
+            .filter_map(|(_, message)| match message {
+                StreamMessage::Audio(_) => None,
+                StreamMessage::Frame(_) => Some(StreamMessage::Frame(Vec::new())),
+                status => Some(status.clone()),
             })
             .collect();
         assert_eq!(
