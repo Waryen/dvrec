@@ -167,6 +167,48 @@ describe("Preview panel", () => {
     expect(screen.getByRole("button", { name: /stop preview/i })).toBeDisabled();
   });
 
+  it("ignores a late frame from a stopped session (no zombie frame, no leak)", async () => {
+    render(<PreviewPanel />);
+    await startStreaming();
+    // Hold the stopped session's frame channel, then stop.
+    const staleFrame = frameChannel();
+    fireEvent.click(screen.getByRole("button", { name: /stop preview/i }));
+    await screen.findByText("NO SIGNAL");
+
+    // A frame the backend queued before it observed the stop arrives late.
+    act(() => {
+      staleFrame.onmessage(new Uint8Array([0xff, 0xd8]).buffer);
+    });
+
+    expect(screen.queryByRole("img", { name: /live preview/i })).toBeNull();
+    expect(screen.getByText("NO SIGNAL")).toBeInTheDocument();
+    // No blob was created for the ignored frame, so none leaks.
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+  });
+
+  it("ignores a stale session's `stopped` so it can't tear down a fresh stream", async () => {
+    render(<PreviewPanel />);
+    await startStreaming();
+    const staleStatus = statusChannel();
+
+    // Stop, then start again — a new session with fresh channels.
+    fireEvent.click(screen.getByRole("button", { name: /stop preview/i }));
+    await screen.findByText("NO SIGNAL");
+    await startStreaming();
+
+    // The previous streamer, torn down, emits `stopped` on its old channel.
+    act(() => {
+      staleStatus.onmessage({ state: "stopped" });
+    });
+
+    // The fresh session stays live: a frame on the new channel still renders.
+    pushFrame();
+    expect(
+      await screen.findByRole("img", { name: /live preview/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /stop preview/i })).toBeEnabled();
+  });
+
   it("revokes the active frame's blob URL on unmount", async () => {
     const { unmount } = render(<PreviewPanel />);
     await startStreaming();

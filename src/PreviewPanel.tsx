@@ -25,6 +25,13 @@ function PreviewPanel() {
   const [error, setError] = useState<string | null>(null);
   // Mirrors frameUrl so unmount cleanup can revoke the last blob URL.
   const frameUrlRef = useRef<string | null>(null);
+  // Identifies the current preview session. The backend binds each
+  // start_preview to its own channels that outlive a stop, and a torn-down
+  // streamer can still emit a trailing frame or `stopped` on its old channel.
+  // Handlers capture the session they were opened for and ignore messages once
+  // it is superseded, so a stale channel can't clear a live preview or freeze a
+  // stopped one.
+  const sessionRef = useRef(0);
 
   useEffect(() => {
     frameUrlRef.current = frameUrl;
@@ -69,15 +76,23 @@ function PreviewPanel() {
         // Backend-initiated teardown (e.g. the active source vanished).
         setStreaming(false);
         clearFrame();
+        setFormat(null);
         break;
     }
   }
 
   async function startPreview() {
+    const session = sessionRef.current + 1;
+    sessionRef.current = session;
+    const current = () => session === sessionRef.current;
     const onFrame = new Channel<ArrayBuffer>();
-    onFrame.onmessage = showFrame;
+    onFrame.onmessage = (bytes) => {
+      if (current()) showFrame(bytes);
+    };
     const onStatus = new Channel<PreviewStatus>();
-    onStatus.onmessage = handleStatus;
+    onStatus.onmessage = (status) => {
+      if (current()) handleStatus(status);
+    };
     try {
       await invoke("start_preview", { onFrame, onStatus });
     } catch (e) {
@@ -89,6 +104,9 @@ function PreviewPanel() {
   }
 
   async function stopPreview() {
+    // Supersede the session first so any frame or `stopped` the backend already
+    // queued on the old channels is ignored rather than left on screen.
+    sessionRef.current += 1;
     await invoke("stop_preview");
     setStreaming(false);
     clearFrame();

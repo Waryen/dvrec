@@ -208,6 +208,15 @@ pub enum StreamMessage {
 #[derive(Debug)]
 pub struct ChannelClosed;
 
+/// While the signal stays lost, re-assert the unchanged `NoSignal` status at
+/// least this often. A `send` is the only way to notice the webview closed;
+/// without a periodic probe a stream that loses signal and then loses its
+/// channel would poll forever with `running` stuck true, and no later
+/// `start_preview` could revive the preview (its `begin` would keep failing).
+/// The frontend dedupes an unchanged status, so the heartbeat is invisible —
+/// it exists only to test channel liveness across a sustained dropout.
+const NO_SIGNAL_LIVENESS_INTERVAL: Duration = Duration::from_millis(500);
+
 /// The preview streaming loop: polls `controller` for events, emits frames
 /// and status *transitions* (not per-tick repeats), and paces on the frame
 /// standard's deadline grid. Injected `sleep`/`now` keep it testable against
@@ -223,6 +232,7 @@ pub fn run_preview_stream(
 ) {
     let mut pacer = FramePacer::new(VideoStandard::Pal.frame_interval());
     let mut last_status: Option<PreviewStatus> = None;
+    let mut last_emit = now();
     loop {
         let event = controller.next_event(ticket);
         let status = match &event {
@@ -230,12 +240,19 @@ pub fn run_preview_stream(
             PreviewEvent::NoSignal => PreviewStatus::NoSignal,
             PreviewEvent::Frame { standard, .. } => PreviewStatus::signal(*standard),
         };
-        if last_status.as_ref() != Some(&status) {
+        // Emit on a real transition, or — while the signal is lost — as a
+        // periodic liveness probe, so a webview that closes mid-dropout is
+        // detected and the stream released instead of polling forever.
+        let is_transition = last_status.as_ref() != Some(&status);
+        let liveness_due = matches!(event, PreviewEvent::NoSignal)
+            && now().saturating_duration_since(last_emit) >= NO_SIGNAL_LIVENESS_INTERVAL;
+        if is_transition || liveness_due {
             if emit(StreamMessage::Status(status.clone())).is_err() {
                 controller.release(ticket);
                 return;
             }
             last_status = Some(status);
+            last_emit = now();
         }
         match event {
             PreviewEvent::Stopped => return,
@@ -250,6 +267,7 @@ pub fn run_preview_stream(
                     controller.release(ticket);
                     return;
                 }
+                last_emit = now();
                 sleep(pacer.delay_until_next(now()));
             }
         }
@@ -667,5 +685,42 @@ mod tests {
             "a dead webview must release the stream so a new one can begin",
         );
         assert!(controller.begin().is_some(), "the preview can start again");
+    }
+
+    #[test]
+    fn a_channel_that_closes_during_sustained_signal_loss_releases_the_stream() {
+        // A clip too short for one frame: the source reports NoSignal on every
+        // poll and never yields a frame ("no tape").
+        let controller = controller_with(Box::new(MockDvSource::from_bytes(vec![0u8; 16])));
+        let ticket = controller.begin().expect("preview begins");
+
+        let clock = Cell::new(Instant::now());
+        let emits = Cell::new(0usize);
+        run_preview_stream(
+            &controller,
+            &ticket,
+            |_message| {
+                emits.set(emits.get() + 1);
+                // The first emit is the initial NoSignal transition (webview
+                // still alive); by the next one — the liveness heartbeat — the
+                // webview has closed.
+                if emits.get() >= 2 {
+                    Err(ChannelClosed)
+                } else {
+                    Ok(())
+                }
+            },
+            |delay| clock.set(clock.get() + delay),
+            || clock.get(),
+        );
+
+        assert!(
+            emits.get() >= 2,
+            "sustained signal loss must keep probing the channel, not go silent after the first status",
+        );
+        assert!(
+            !controller.is_running(),
+            "a webview that closes during signal loss must release the stream, not leave it stuck running",
+        );
     }
 }
