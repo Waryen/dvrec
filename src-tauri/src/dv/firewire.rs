@@ -15,12 +15,15 @@
 //! ```
 //!
 //! so Windows' own DV codec (qdv.dll) does the decode in-graph. The grabber
-//! buffers the most recent decoded frame and `next_frame` polls it at the
-//! preview's pace. Because decode happens in-graph, frames leave this adapter
-//! *pre-decoded*, wrapped in the [`super::decoder::PREDECODED_MAGIC`]
-//! envelope — a documented spike detour from ADR-0002's raw-DV emission,
-//! retired once a real in-Rust DV decoder lands (raw DV is still required
-//! later for recording and cassette metadata).
+//! buffers the most recent decoded frame and `next_signal` polls it at the
+//! preview's pace, reporting [`DvSignal::NoSignal`] while the graph has no
+//! frame to offer (tape-lock delay after start, no tape, dropout) — the
+//! preview keeps polling and recovers when frames flow (ADR-0006). Because
+//! decode happens in-graph, frames leave this adapter *pre-decoded*, wrapped
+//! in the [`super::decoder::PREDECODED_MAGIC`] envelope — a documented spike
+//! detour from ADR-0002's raw-DV emission, retired once a real in-Rust DV
+//! decoder lands (raw DV is still required later for recording and cassette
+//! metadata).
 //!
 //! ## Threading
 //!
@@ -42,7 +45,6 @@ use std::ffi::c_void;
 use std::sync::mpsc;
 use std::sync::OnceLock;
 use std::thread;
-use std::time::{Duration, Instant};
 
 use windows::core::{
     interface, IUnknown, IUnknown_Vtbl, Interface, BSTR, GUID, HRESULT, PCWSTR, VARIANT,
@@ -63,7 +65,7 @@ use windows::Win32::System::Com::{
 };
 
 use super::decoder::{encode_predecoded, RgbImage};
-use super::{DvFrame, DvSource, DvSourceInfo};
+use super::{DvFrame, DvSignal, DvSource, DvSourceInfo};
 
 // The SampleGrabber / Null Renderer pair lives in qedit.dll, which the
 // Windows SDK metadata (and therefore windows-rs) does not describe, so their
@@ -77,14 +79,6 @@ const CLSID_NULL_RENDERER: GUID = GUID::from_u128(0xc1f400a4_3f08_11d3_9f0b_0060
 /// device path starts with this prefix — the discriminator that separates DV
 /// decks from webcams inside the same "video input" category.
 const AVC_DEVICE_PATH_PREFIX: &str = r"\\?\avc#";
-
-/// How long `next_frame` waits for the graph to deliver a (first) frame
-/// before reporting the stream exhausted. Generous because `msdv.sys` takes a
-/// moment to lock onto the tape signal after the graph starts.
-const FRAME_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Poll interval while waiting on the grabber's buffer (one PAL frame period).
-const FRAME_POLL_INTERVAL: Duration = Duration::from_millis(40);
 
 /// The classic qedit.dll SampleGrabber interface, declared by hand for the
 /// same metadata reason as its CLSID above. Vtable order follows qedit.h
@@ -106,7 +100,7 @@ unsafe trait ISampleGrabber: IUnknown {
 enum Request {
     Scan(mpsc::Sender<Vec<DvSourceInfo>>),
     Open(String, mpsc::Sender<Option<u64>>),
-    NextFrame(u64, mpsc::Sender<Option<DvFrame>>),
+    NextSignal(u64, mpsc::Sender<DvSignal>),
     Close(u64),
 }
 
@@ -159,9 +153,12 @@ fn serve(receiver: mpsc::Receiver<Request>) {
                 };
                 let _ = reply.send(handle);
             }
-            Request::NextFrame(handle, reply) => {
-                let frame = graphs.get_mut(&handle).and_then(GraphSource::next_frame);
-                let _ = reply.send(frame);
+            Request::NextSignal(handle, reply) => {
+                // A closed (or never-opened) handle has no signal to offer.
+                let signal = graphs
+                    .get_mut(&handle)
+                    .map_or(DvSignal::NoSignal, GraphSource::next_signal);
+                let _ = reply.send(signal);
             }
             Request::Close(handle) => {
                 graphs.remove(&handle);
@@ -198,11 +195,13 @@ impl FirewireDvSource {
 }
 
 impl DvSource for FirewireDvSource {
-    /// Fetches the graph's latest decoded frame, waiting out the tape-lock
-    /// delay after start. `None` once no frame arrives within
-    /// [`FRAME_WAIT_TIMEOUT`] (no signal), which stops the preview cleanly.
-    fn next_frame(&mut self) -> Option<DvFrame> {
-        round_trip(|reply| Request::NextFrame(self.handle, reply)).flatten()
+    /// Fetches the graph's latest decoded frame, or reports signal loss while
+    /// the graph has none to offer (tape-lock delay after start, no tape,
+    /// dropout). The preview polls at frame cadence and recovers as soon as
+    /// frames flow again — no blocking wait here, so stop/select stay
+    /// responsive.
+    fn next_signal(&mut self) -> DvSignal {
+        round_trip(|reply| Request::NextSignal(self.handle, reply)).unwrap_or(DvSignal::NoSignal)
     }
 }
 
@@ -407,37 +406,30 @@ impl GraphSource {
         geometry
     }
 
-    /// Polls the grabber's latest decoded frame, waiting out the tape-lock
-    /// delay after start. `None` once no frame arrives within
-    /// [`FRAME_WAIT_TIMEOUT`] (no signal).
-    fn next_frame(&mut self) -> Option<DvFrame> {
+    /// Fetches the grabber's latest decoded frame, or reports signal loss
+    /// when it has none to offer. `GetCurrentBuffer` fails with
+    /// VFW_E_WRONG_STATE until the first sample lands (msdv takes a moment to
+    /// lock onto the tape after the graph starts) — that stretch, and any
+    /// transient probe/fill hiccup, is a `NoSignal` tick the caller polls
+    /// through at frame cadence, not the end of the stream.
+    fn next_signal(&mut self) -> DvSignal {
         let expected = self.width * self.height * 3;
-        let deadline = Instant::now() + FRAME_WAIT_TIMEOUT;
-        loop {
-            let mut size: i32 = 0;
-            let probed = unsafe {
+        let mut size: i32 = 0;
+        let probed = unsafe {
+            self.grabber
+                .GetCurrentBuffer(&mut size, std::ptr::null_mut())
+        };
+        if probed.is_ok() && size as usize >= expected {
+            let mut dib = vec![0u8; size as usize];
+            let filled = unsafe {
                 self.grabber
-                    .GetCurrentBuffer(&mut size, std::ptr::null_mut())
+                    .GetCurrentBuffer(&mut size, dib.as_mut_ptr() as *mut c_void)
             };
-            if probed.is_ok() && size as usize >= expected {
-                let mut dib = vec![0u8; size as usize];
-                let filled = unsafe {
-                    self.grabber
-                        .GetCurrentBuffer(&mut size, dib.as_mut_ptr() as *mut c_void)
-                };
-                if filled.is_ok() {
-                    return Some(self.to_frame(&dib[..expected]));
-                }
-                // A transient fill failure retries like a probe failure —
-                // returning None here would end the stream over one hiccup.
+            if filled.is_ok() {
+                return DvSignal::Frame(self.to_frame(&dib[..expected]));
             }
-            // VFW_E_WRONG_STATE until the first sample lands; keep waiting.
-            if Instant::now() >= deadline {
-                eprintln!("firewire: no frame within {FRAME_WAIT_TIMEOUT:?} — no signal?");
-                return None;
-            }
-            std::thread::sleep(FRAME_POLL_INTERVAL);
         }
+        DvSignal::NoSignal
     }
 
     /// Converts the grabber's bottom-up BGR DIB into the pipeline's top-down

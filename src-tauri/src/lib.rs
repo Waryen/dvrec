@@ -1,16 +1,13 @@
 use serde::Serialize;
 use std::sync::Mutex;
 use std::thread;
-use std::time::Duration;
+use std::time::Instant;
 use tauri::ipc::{Channel, InvokeResponseBody};
 
 pub mod dv;
 
-use dv::preview::PreviewController;
+use dv::preview::{run_preview_stream, ChannelClosed, PreviewController, StreamMessage};
 use dv::sources::{SourceRegistry, SourcesSnapshot};
-
-/// Interval between PAL preview frames (~25 fps).
-const FRAME_INTERVAL: Duration = Duration::from_millis(40);
 
 /// Holds the preview controller; its source slot is filled by selecting a
 /// source through the registry.
@@ -43,34 +40,45 @@ fn select_dv_source(
         .map_err(|error| error.to_string())
 }
 
-/// Starts preview: streams JPEG frames to the UI over `on_frame` at PAL rate
-/// until `stop_preview` (or the channel closes). Frames cross as compact JPEGs,
-/// not raw pixels (ADR-0005).
+/// Starts preview: streams JPEG frames to the UI over `on_frame` at the
+/// source standard's frame rate (deadline-paced, so encode/send cost doesn't
+/// accumulate as lag) and status transitions — geometry, signal loss,
+/// teardown — over `on_status`, until `stop_preview` or a channel closes.
+/// Frames cross as compact JPEGs, not raw pixels (ADR-0005).
 #[tauri::command]
-fn start_preview(on_frame: Channel, state: tauri::State<'_, PreviewState>) -> Result<(), String> {
+fn start_preview(
+    on_frame: Channel,
+    on_status: Channel,
+    state: tauri::State<'_, PreviewState>,
+) -> Result<(), String> {
     let controller = state.controller.clone();
     if !controller.has_source() {
         return Err("no DV source selected — scan for sources and select one".into());
     }
 
-    if controller.is_running() {
+    // `begin` admits exactly one streaming thread; a second start while
+    // running is a no-op rather than a second producer.
+    let Some(ticket) = controller.begin() else {
         return Ok(());
-    }
-    controller.start();
+    };
 
     thread::spawn(move || {
-        while let Some(jpeg) = controller.next_jpeg() {
-            if on_frame.send(InvokeResponseBody::Raw(jpeg)).is_err() {
-                // The webview went away; stop producing.
-                break;
-            }
-            thread::sleep(FRAME_INTERVAL);
-        }
-        // Every exit — webview teardown or an exhausted source (e.g. the
-        // firewire adapter's no-signal timeout) — must flip the flag, or the
-        // preview stays "running" with no producer thread and Start can never
-        // respawn it.
-        controller.stop();
+        run_preview_stream(
+            &controller,
+            &ticket,
+            |message| {
+                let sent = match message {
+                    StreamMessage::Frame(jpeg) => on_frame.send(InvokeResponseBody::Raw(jpeg)),
+                    StreamMessage::Status(status) => on_status.send(InvokeResponseBody::Json(
+                        serde_json::to_string(&status)
+                            .expect("preview status serialization cannot fail"),
+                    )),
+                };
+                sent.map_err(|_| ChannelClosed)
+            },
+            thread::sleep,
+            Instant::now,
+        );
     });
     Ok(())
 }

@@ -96,7 +96,9 @@ mod tests {
             .open(&detected[0].id)
             .expect("a detected source must open");
 
-        let first = source.next_frame().expect("fixture yields a first frame");
+        let crate::dv::DvSignal::Frame(first) = source.next_signal() else {
+            panic!("fixture yields a first frame");
+        };
         let decoded = MinimalDvDecoder.decode(&first);
         assert_eq!(
             &decoded.pixels[0..3],
@@ -105,7 +107,7 @@ mod tests {
         );
 
         assert!(
-            source.next_frame().is_some(),
+            matches!(source.next_signal(), crate::dv::DvSignal::Frame(_)),
             "the fixture must keep streaming",
         );
     }
