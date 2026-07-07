@@ -179,10 +179,53 @@ h1 {
   letter-spacing: 0.2em;
 }
 
+.preview-meters {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3em;
+  margin-top: 0.5em;
+}
+
+.preview-meter {
+  display: grid;
+  grid-template-columns: 1em 1fr;
+  align-items: center;
+  column-gap: 0.5em;
+}
+
+.preview-meter-label {
+  font-size: 0.75em;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  opacity: 0.7;
+}
+
+.preview-meter-track {
+  height: 0.5em;
+  border-radius: 3px;
+  background-color: rgba(128, 128, 128, 0.25);
+  overflow: hidden;
+}
+
+.preview-meter-fill {
+  height: 100%;
+  /* green → amber → red as the level climbs toward clipping */
+  background: linear-gradient(to right, #2ea043 0%, #d29922 75%, #b3261e 100%);
+  /* Sized to the whole track so a partial width reveals the low-level green
+     first and only shows the red end near full scale. */
+  background-size: 6em 100%;
+  transition: width 80ms linear;
+}
+
 .preview-controls {
   display: flex;
   gap: 0.5em;
   margin-top: 0.6em;
+}
+
+.preview-mute[aria-pressed="true"] {
+  border-color: #b3261e;
+  color: #b3261e;
 }
 
 .preview-error {

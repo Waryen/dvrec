@@ -1,6 +1,7 @@
 //! DV capture pipeline: the `DvSource` port and the pieces that sit above it
 //! (decode, preview transport). See `docs/adr/0002-*` and `docs/adr/0003-*`.
 
+pub mod audio;
 pub mod decoder;
 #[cfg(all(target_os = "windows", feature = "firewire-source"))]
 pub mod firewire;
@@ -98,6 +99,18 @@ impl VideoStandard {
         match self {
             VideoStandard::Pal => "PAL",
             VideoStandard::Ntsc => "NTSC",
+        }
+    }
+
+    /// PCM sample-frames (L+R pairs) of audio in one video frame at
+    /// [`audio::AUDIO_SAMPLE_RATE`]. PAL divides evenly (48000/25 = 1920); NTSC's
+    /// 30000/1001 fps averages 1601.6 samples/frame, which real DV spreads over
+    /// a 5-frame cadence — the synthetic path approximates it as a constant
+    /// 1602, exactness being a real audio decoder's job.
+    pub fn audio_samples_per_frame(self) -> usize {
+        match self {
+            VideoStandard::Pal => 1920,
+            VideoStandard::Ntsc => 1602,
         }
     }
 

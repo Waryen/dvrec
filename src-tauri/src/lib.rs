@@ -42,12 +42,15 @@ fn select_dv_source(
 
 /// Starts preview: streams JPEG frames to the UI over `on_frame` at the
 /// source standard's frame rate (deadline-paced, so encode/send cost doesn't
-/// accumulate as lag) and status transitions — geometry, signal loss,
-/// teardown — over `on_status`, until `stop_preview` or a channel closes.
-/// Frames cross as compact JPEGs, not raw pixels (ADR-0005).
+/// accumulate as lag), the matching interleaved-stereo PCM over `on_audio`
+/// alongside each frame (ADR-0007), and status transitions — geometry, signal
+/// loss, teardown — over `on_status`, until `stop_preview` or a channel closes.
+/// Frames cross as compact JPEGs, not raw pixels (ADR-0005); audio as raw
+/// little-endian i16 PCM the webview plays and meters.
 #[tauri::command]
 fn start_preview(
     on_frame: Channel,
+    on_audio: Channel,
     on_status: Channel,
     state: tauri::State<'_, PreviewState>,
 ) -> Result<(), String> {
@@ -69,6 +72,7 @@ fn start_preview(
             |message| {
                 let sent = match message {
                     StreamMessage::Frame(jpeg) => on_frame.send(InvokeResponseBody::Raw(jpeg)),
+                    StreamMessage::Audio(pcm) => on_audio.send(InvokeResponseBody::Raw(pcm)),
                     StreamMessage::Status(status) => on_status.send(InvokeResponseBody::Json(
                         serde_json::to_string(&status)
                             .expect("preview status serialization cannot fail"),
@@ -111,7 +115,10 @@ fn get_app_info() -> AppInfo {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let controller = PreviewController::new(Box::new(dv::decoder::MinimalDvDecoder));
+    let controller = PreviewController::new(
+        Box::new(dv::decoder::MinimalDvDecoder),
+        Box::new(dv::audio::MinimalDvAudioDecoder),
+    );
     // Detect sources once at startup so the UI opens with the catalog's truth;
     // what the catalog contains is the build's concern (mock fixture with
     // `--features mock-source`, nothing until the real adapter lands).

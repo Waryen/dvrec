@@ -104,6 +104,7 @@ impl SourceRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dv::audio::MinimalDvAudioDecoder;
     use crate::dv::decoder::MinimalDvDecoder;
     use crate::dv::preview::{PreviewController, PreviewEvent, PreviewTicket};
     use crate::dv::test_support::{assert_close, source_of, top_left_pixel};
@@ -167,7 +168,8 @@ mod tests {
     }
 
     fn registry_over(catalog: &StubCatalog) -> (SourceRegistry, PreviewController) {
-        let preview = PreviewController::new(Box::new(MinimalDvDecoder));
+        let preview =
+            PreviewController::new(Box::new(MinimalDvDecoder), Box::new(MinimalDvAudioDecoder));
         let registry = SourceRegistry::new(Box::new(catalog.clone()), preview.clone());
         (registry, preview)
     }
