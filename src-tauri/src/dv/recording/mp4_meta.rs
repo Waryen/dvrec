@@ -297,52 +297,19 @@ fn try_patch(path: &Path, epoch_seconds: u64) -> Result<(), ()> {
     Ok(())
 }
 
+/// Shared ISO-BMFF test fixture builders — an `mvhd`/`tkhd`/`mdhd` box tree
+/// and the epoch constant one specific recorded datetime encodes to.
+/// [`mp4_meta`](self)'s own tests exercise the box walker directly against
+/// these fixtures; `recording`'s tests drive the *same* shape end to end
+/// through [`super::super::Recorder`] and a fake sink. Both suites need
+/// byte-identical fixtures — a divergence between two hand-maintained copies
+/// would silently narrow what's actually being tested — so this is the one
+/// place they're built.
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample() -> RecordedDatetime {
-        RecordedDatetime {
-            year: 2003,
-            month: 7,
-            day: 14,
-            hour: 21,
-            minute: 30,
-            second: 0,
-        }
-    }
-
-    /// Hand-derived: 2003-07-14 is 12247 days after the Unix epoch (33 years
-    /// incl. 8 leap years to 2003-01-01 = 12053 days, + 194 days to Jul 14).
-    /// 12247 × 86400 + 21×3600 + 30×60 = 1_058_218_200 Unix seconds. Adding
-    /// the MP4↔Unix epoch offset (2_082_844_800 s, see
-    /// [`MP4_EPOCH_UNIX_OFFSET_SECONDS`]) gives 3_141_063_000. Cross-checked
-    /// against the well-known constant for 2000-01-01 00:00:00 UTC in the
-    /// same epoch (3_029_529_600, widely published for the classic Mac/
-    /// QuickTime epoch) via the same `days_from_civil` + offset formula.
-    const SAMPLE_MP4_EPOCH_SECONDS: u64 = 3_141_063_000;
-
-    #[test]
-    fn mp4_epoch_seconds_matches_the_hand_derived_constant() {
-        assert_eq!(mp4_epoch_seconds(sample()), Some(SAMPLE_MP4_EPOCH_SECONDS));
-    }
-
-    #[test]
-    fn mp4_epoch_seconds_matches_the_well_known_y2k_constant() {
-        let y2k = RecordedDatetime {
-            year: 2000,
-            month: 1,
-            day: 1,
-            hour: 0,
-            minute: 0,
-            second: 0,
-        };
-        assert_eq!(mp4_epoch_seconds(y2k), Some(3_029_529_600));
-    }
-
+pub(crate) mod test_support {
     /// Builds one ISO-BMFF box: a big-endian 4-byte size, the 4-byte type,
     /// then `payload`.
-    fn make_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    pub(crate) fn make_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         let size = (8 + payload.len()) as u32;
         out.extend_from_slice(&size.to_be_bytes());
@@ -356,7 +323,12 @@ mod tests {
     /// bytes so the box is a plausible size (callers don't need those extra
     /// fields to be meaningful — this module never reads past
     /// modification_time).
-    fn time_payload(version1: bool, creation: u64, modification: u64, filler: usize) -> Vec<u8> {
+    pub(crate) fn time_payload(
+        version1: bool,
+        creation: u64,
+        modification: u64,
+        filler: usize,
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         out.push(if version1 { 1 } else { 0 });
         out.extend_from_slice(&[0, 0, 0]); // flags
@@ -374,7 +346,7 @@ mod tests {
     /// A minimal `ftyp` + `moov{mvhd, trak{tkhd, mdia{mdhd}}}` file, every
     /// time box at `version1`'s width, every creation/modification time set
     /// to `initial` (simulating whatever "now" the sink stamped at finalize).
-    fn minimal_mp4(version1: bool, initial: u64) -> Vec<u8> {
+    pub(crate) fn minimal_mp4(version1: bool, initial: u64) -> Vec<u8> {
         let ftyp = make_box(b"ftyp", b"mp42\0\0\0\0mp42isom");
         let mvhd = make_box(b"mvhd", &time_payload(version1, initial, initial, 80));
         let tkhd = make_box(b"tkhd", &time_payload(version1, initial, initial, 60));
@@ -383,6 +355,54 @@ mod tests {
         let trak = make_box(b"trak", &[tkhd, mdia].concat());
         let moov = make_box(b"moov", &[mvhd, trak].concat());
         [ftyp, moov].concat()
+    }
+
+    /// 2003-07-14 21:30:00 UTC in MP4/QuickTime epoch seconds — the datetime
+    /// [`crate::dv::synth::FIXTURE_RECORDED_DATETIME`] carries. Hand-derived:
+    /// 2003-07-14 is 12247 days after the Unix epoch (33 years incl. 8 leap
+    /// years to 2003-01-01 = 12053 days, + 194 days to Jul 14). 12247 ×
+    /// 86400 + 21×3600 + 30×60 = 1_058_218_200 Unix seconds. Adding the
+    /// MP4↔Unix epoch offset (2_082_844_800 s, see
+    /// [`super::MP4_EPOCH_UNIX_OFFSET_SECONDS`]) gives 3_141_063_000.
+    /// Cross-checked against the well-known constant for 2000-01-01
+    /// 00:00:00 UTC in the same epoch (3_029_529_600, widely published for
+    /// the classic Mac/QuickTime epoch) via the same `days_from_civil` +
+    /// offset formula.
+    pub(crate) const SAMPLE_MP4_EPOCH_SECONDS: u64 = 3_141_063_000;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{make_box, minimal_mp4, time_payload, SAMPLE_MP4_EPOCH_SECONDS};
+    use super::*;
+
+    fn sample() -> RecordedDatetime {
+        RecordedDatetime {
+            year: 2003,
+            month: 7,
+            day: 14,
+            hour: 21,
+            minute: 30,
+            second: 0,
+        }
+    }
+
+    #[test]
+    fn mp4_epoch_seconds_matches_the_hand_derived_constant() {
+        assert_eq!(mp4_epoch_seconds(sample()), Some(SAMPLE_MP4_EPOCH_SECONDS));
+    }
+
+    #[test]
+    fn mp4_epoch_seconds_matches_the_well_known_y2k_constant() {
+        let y2k = RecordedDatetime {
+            year: 2000,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+        };
+        assert_eq!(mp4_epoch_seconds(y2k), Some(3_029_529_600));
     }
 
     /// Re-parses `bytes` (an in-memory copy of what's now on disk) and

@@ -542,6 +542,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
+    use super::mp4_meta::test_support::{minimal_mp4, SAMPLE_MP4_EPOCH_SECONDS};
+
     /// What a [`FakeSink`] recorded about a session, shared with the test.
     #[derive(Default)]
     struct SinkLog {
@@ -602,44 +604,14 @@ mod tests {
         }
     }
 
-    /// Builds one ISO-BMFF box: big-endian size, 4-byte type, payload.
-    fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let size = (8 + payload.len()) as u32;
-        out.extend_from_slice(&size.to_be_bytes());
-        out.extend_from_slice(kind);
-        out.extend_from_slice(payload);
-        out
-    }
-
-    /// A version-0 `mvhd`/`tkhd`/`mdhd` payload: version+flags, a
-    /// placeholder creation/modification time of 0 (simulating whatever
-    /// "now" a real sink would have stamped), then filler so the box is a
-    /// plausible size.
-    fn placeholder_time_payload(filler: usize) -> Vec<u8> {
-        let mut out = vec![0u8; 12]; // version+flags(4) + creation(4) + modification(4), all zero
-        out.extend(std::iter::repeat(0u8).take(filler));
-        out
-    }
-
-    /// A minimal but structurally real `ftyp`+`moov{mvhd, trak{tkhd,
-    /// mdia{mdhd}}}` file, every time field a version-0 placeholder — the
-    /// shape [`mp4_meta::patch_recorded_datetime`] is documented to rewrite.
-    fn minimal_mp4_with_moov() -> Vec<u8> {
-        let ftyp = mp4_box(b"ftyp", b"mp42\0\0\0\0mp42isom");
-        let mvhd = mp4_box(b"mvhd", &placeholder_time_payload(80));
-        let tkhd = mp4_box(b"tkhd", &placeholder_time_payload(60));
-        let mdhd = mp4_box(b"mdhd", &placeholder_time_payload(4));
-        let mdia = mp4_box(b"mdia", &mdhd);
-        let trak = mp4_box(b"trak", &[tkhd, mdia].concat());
-        let moov = mp4_box(b"moov", &[mvhd, trak].concat());
-        [ftyp, moov].concat()
-    }
-
     /// Reads back `mvhd`'s (version-0) creation_time from a file built by
-    /// [`minimal_mp4_with_moov`] — an independent re-parse, not a reuse of
-    /// the module's own box walker, so a passing assertion means the bytes on
-    /// disk are actually right.
+    /// the shared [`super::mp4_meta::test_support::minimal_mp4`] fixture —
+    /// an independent re-parse, not a reuse of `mp4_meta`'s own box walker
+    /// (`mp4_meta`'s tests have their own, more thorough independent reader
+    /// that also covers `tkhd`/`mdhd` and the 64-bit form). Reading just
+    /// `mvhd` is enough here: this suite's job is proving the end-to-end
+    /// `Recorder`/`FakeSink` path actually reaches the patch step and writes
+    /// real bytes to disk, not re-verifying the box walker itself.
     fn read_mvhd_creation_time(bytes: &[u8]) -> u32 {
         let ftyp_size = u32::from_be_bytes(bytes[0..4].try_into().unwrap()) as usize;
         let moov_payload = ftyp_size + 8;
@@ -662,7 +634,7 @@ mod tests {
             // A minimal MP4-shaped header so the written file is a real,
             // non-empty artifact at the chosen path.
             let bytes = if self.with_moov {
-                minimal_mp4_with_moov()
+                minimal_mp4(false, 0)
             } else {
                 b"\0\0\0\x18ftypmp42".to_vec()
             };
@@ -804,12 +776,12 @@ mod tests {
 
         let bytes = std::fs::read(&path).expect("finished file exists");
         // 2003-07-14 21:30:00 UTC in MP4/QuickTime epoch seconds — see
-        // `mp4_meta::tests::SAMPLE_MP4_EPOCH_SECONDS` for the hand-derived
+        // `test_support::SAMPLE_MP4_EPOCH_SECONDS` for the hand-derived
         // computation this matches (`FIXTURE_RECORDED_DATETIME` is the same
         // datetime).
         assert_eq!(
             read_mvhd_creation_time(&bytes),
-            3_141_063_000,
+            SAMPLE_MP4_EPOCH_SECONDS as u32,
             "the finished file's mvhd creation_time is the cassette's recorded date/time",
         );
     }
@@ -844,7 +816,7 @@ mod tests {
         let bytes = std::fs::read(&path).expect("finished file exists");
         assert_eq!(
             read_mvhd_creation_time(&bytes),
-            3_141_063_000, // `first`, 21:30 — not `later`, 22:30
+            SAMPLE_MP4_EPOCH_SECONDS as u32, // `first`, 21:30 — not `later`, 22:30
             "the file is stamped with the footage's starting datetime",
         );
     }
@@ -910,7 +882,7 @@ mod tests {
         recorder.finish().expect("finalizes");
 
         let bytes = std::fs::read(&path).expect("finished file exists");
-        assert_eq!(read_mvhd_creation_time(&bytes), 3_141_063_000);
+        assert_eq!(read_mvhd_creation_time(&bytes), SAMPLE_MP4_EPOCH_SECONDS as u32);
     }
 
     #[test]
