@@ -426,16 +426,18 @@ impl PreviewController {
     pub fn recording_snapshot(&self) -> RecordingSnapshot {
         let recording = self.recording.lock().expect("recording lock poisoned");
         match recording.as_ref() {
-            Some(recorder) if recorder.is_paused() => RecordingSnapshot {
-                state: RecordingLifecycle::Paused,
-                path: Some(recorder.path()),
-                recorded_ms: recorder.recorded_duration().as_millis() as u64,
-            },
-            Some(recorder) => RecordingSnapshot {
-                state: RecordingLifecycle::Recording,
-                path: Some(recorder.path()),
-                recorded_ms: recorder.recorded_duration().as_millis() as u64,
-            },
+            Some(recorder) => {
+                let state = if recorder.is_paused() {
+                    RecordingLifecycle::Paused
+                } else {
+                    RecordingLifecycle::Recording
+                };
+                RecordingSnapshot {
+                    state,
+                    path: Some(recorder.path()),
+                    recorded_ms: recorder.recorded_duration().as_millis() as u64,
+                }
+            }
             None => RecordingSnapshot {
                 state: RecordingLifecycle::Idle,
                 path: None,

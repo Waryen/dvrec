@@ -307,7 +307,7 @@ impl Recorder {
         audio: &AudioFrame,
         standard: VideoStandard,
     ) -> Result<(), String> {
-        let pinned = match self.pinned {
+        match self.pinned {
             Some(pinned) => {
                 if pinned.standard != standard
                     || pinned.width != image.width
@@ -324,23 +324,22 @@ impl Recorder {
                         standard.label(),
                     ));
                 }
-                pinned
             }
             None => {
                 self.sink.begin(&self.path, image, standard)?;
-                let pinned = Pinned {
+                self.pinned = Some(Pinned {
                     standard,
                     width: image.width,
                     height: image.height,
-                };
-                self.pinned = Some(pinned);
-                pinned
+                });
             }
         };
         // Video rides the pinned frame grid: index × the pinned standard's
         // interval, so a later frame can never retroactively rescale past
-        // sample times.
-        let video_timestamp = pinned.standard.frame_interval() * self.video_frame_index as u32;
+        // sample times. `pinned` is `Some` at this point (set above if this is
+        // the first frame), so this is exactly `recorded_duration()`'s formula
+        // — reuse it instead of re-deriving it.
+        let video_timestamp = self.recorded_duration();
         self.sink.write_video(image, video_timestamp)?;
         // Audio rides the PCM it has actually written, independent of the video
         // clock. Each NTSC buffer carries a constant 1602 samples (33.375 ms),
