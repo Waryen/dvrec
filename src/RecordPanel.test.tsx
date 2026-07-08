@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import RecordPanel from "./RecordPanel";
+import RecordPanel, { formatDuration } from "./RecordPanel";
 
 // Hoisted so the (hoisted) vi.mock factories below can reference them.
 const { invokeMock, openMock, MockChannel } = vi.hoisted(() => {
@@ -73,7 +73,7 @@ describe("Record panel", () => {
     invokeMock.mockImplementation((command: unknown) => {
       switch (command) {
         case "recording_state":
-          return Promise.resolve({ state: "idle", path: null });
+          return Promise.resolve({ state: "idle", path: null, recordedMs: 0 });
         case "stop_recording":
           return Promise.resolve({ path: SAVED });
         default:
@@ -197,7 +197,7 @@ describe("Record panel", () => {
     invokeMock.mockImplementation((command: unknown) =>
       command === "start_recording"
         ? Promise.reject("File already exists: holiday_tape.mp4")
-        : Promise.resolve({ state: "idle", path: null }),
+        : Promise.resolve({ state: "idle", path: null, recordedMs: 0 }),
     );
     fireEvent.click(screen.getByRole("button", { name: /start recording/i }));
 
@@ -248,7 +248,7 @@ describe("Record panel", () => {
   it("syncs to the recording state from recording_state on mount", async () => {
     invokeMock.mockImplementation((command: unknown) =>
       command === "recording_state"
-        ? Promise.resolve({ state: "recording", path: SAVED })
+        ? Promise.resolve({ state: "recording", path: SAVED, recordedMs: 0 })
         : Promise.resolve(undefined),
     );
 
@@ -295,7 +295,7 @@ describe("Record panel", () => {
       if (command === "stop_recording")
         return Promise.reject("no recording is in progress");
       if (command === "recording_state")
-        return Promise.resolve({ state: "idle", path: null });
+        return Promise.resolve({ state: "idle", path: null, recordedMs: 0 });
       return Promise.resolve(undefined);
     });
     fireEvent.click(screen.getByRole("button", { name: /stop/i }));
@@ -319,7 +319,7 @@ describe("Record panel", () => {
     invokeMock.mockImplementation((command: unknown) => {
       if (command === "stop_recording") return Promise.reject("transient failure");
       if (command === "recording_state")
-        return Promise.resolve({ state: "recording", path: SAVED });
+        return Promise.resolve({ state: "recording", path: SAVED, recordedMs: 0 });
       return Promise.resolve(undefined);
     });
     fireEvent.click(screen.getByRole("button", { name: /stop/i }));
@@ -410,7 +410,7 @@ describe("Record panel", () => {
   it("syncs to the paused state from recording_state on mount", async () => {
     invokeMock.mockImplementation((command: unknown) =>
       command === "recording_state"
-        ? Promise.resolve({ state: "paused", path: SAVED })
+        ? Promise.resolve({ state: "paused", path: SAVED, recordedMs: 0 })
         : Promise.resolve(undefined),
     );
 
@@ -432,6 +432,7 @@ describe("Record panel", () => {
           ? Promise.resolve({
               state: backendState,
               path: backendState === "recording" ? SAVED : null,
+              recordedMs: 0,
             })
           : Promise.resolve(undefined),
       );
@@ -441,10 +442,10 @@ describe("Record panel", () => {
       await act(async () => {});
       expect(screen.getByText("REC")).toBeInTheDocument();
 
-      // The backend finalizes; the next 2s poll must discover idle.
+      // The backend finalizes; the next 500ms poll must discover idle.
       backendState = "idle";
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(2000);
+        await vi.advanceTimersByTimeAsync(500);
       });
 
       expect(screen.getByText("READY")).toBeInTheDocument();
@@ -454,5 +455,227 @@ describe("Record panel", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  describe("recording duration counter (issue #10)", () => {
+    it("hides the duration counter while idle", async () => {
+      render(<RecordPanel />);
+
+      await screen.findByText("READY");
+      expect(screen.queryByLabelText(/recording duration/i)).toBeNull();
+    });
+
+    it("shows 00:00:00 on start, then grows as polled snapshots report increasing recordedMs", async () => {
+      vi.useFakeTimers();
+      try {
+        let recordedMs = 0;
+        invokeMock.mockImplementation((command: unknown) =>
+          command === "recording_state"
+            ? Promise.resolve({ state: "recording", path: SAVED, recordedMs })
+            : Promise.resolve(undefined),
+        );
+
+        render(<RecordPanel />);
+        // Flush the mount snapshot (a microtask, not a timer).
+        await act(async () => {});
+        expect(screen.getByLabelText(/recording duration/i)).toHaveTextContent(
+          "00:00:00",
+        );
+
+        // The backend has recorded 65s of frames by the next poll.
+        recordedMs = 65_000;
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(500);
+        });
+
+        expect(screen.getByLabelText(/recording duration/i)).toHaveTextContent(
+          "00:01:05",
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("freezes the duration while paused and resumes advancing after resume", async () => {
+      // Pause/resume (issue #9) is count-based on the backend: the polled
+      // recordedMs simply stops changing while paused. The panel should
+      // display whatever the poll reports, so the counter is frozen for as
+      // long as the backend reports the same value, and picks back up once
+      // the backend starts advancing it again.
+      vi.useFakeTimers();
+      try {
+        let state: "recording" | "paused" = "recording";
+        let recordedMs = 2_000;
+        invokeMock.mockImplementation((command: unknown) =>
+          command === "recording_state"
+            ? Promise.resolve({ state, path: SAVED, recordedMs })
+            : Promise.resolve(undefined),
+        );
+
+        render(<RecordPanel />);
+        await act(async () => {});
+        expect(screen.getByText("REC")).toBeInTheDocument();
+        expect(screen.getByLabelText(/recording duration/i)).toHaveTextContent(
+          "00:00:02",
+        );
+
+        // The backend pauses: recordedMs stops advancing.
+        state = "paused";
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(500);
+        });
+        expect(screen.getByText("PAUSED")).toBeInTheDocument();
+        expect(screen.getByLabelText(/recording duration/i)).toHaveTextContent(
+          "00:00:02",
+        );
+
+        // A second poll while still paused: still frozen at the same value.
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(500);
+        });
+        expect(screen.getByLabelText(/recording duration/i)).toHaveTextContent(
+          "00:00:02",
+        );
+
+        // Resume: the backend advances recordedMs again.
+        state = "recording";
+        recordedMs = 3_500;
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(500);
+        });
+        expect(screen.getByText("REC")).toBeInTheDocument();
+        expect(screen.getByLabelText(/recording duration/i)).toHaveTextContent(
+          "00:00:03",
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("resets the duration to 00:00:00 for a new recording, even after a previous one advanced", async () => {
+      // Seed a mid-recording mount (like the existing "syncs ... on mount"
+      // tests) so the panel opens already showing a nonzero duration, without
+      // needing to wait out real poll intervals to grow it.
+      invokeMock.mockImplementation((command: unknown) =>
+        command === "recording_state"
+          ? Promise.resolve({ state: "recording", path: SAVED, recordedMs: 10_000 })
+          : Promise.resolve(undefined),
+      );
+
+      render(<RecordPanel />);
+      await act(async () => {});
+      expect(screen.getByLabelText(/recording duration/i)).toHaveTextContent(
+        "00:00:10",
+      );
+
+      // Stop the recording.
+      invokeMock.mockImplementation((command: unknown) => {
+        switch (command) {
+          case "stop_recording":
+            return Promise.resolve({ path: SAVED });
+          case "recording_state":
+            return Promise.resolve({ state: "idle", path: null, recordedMs: 0 });
+          default:
+            return Promise.resolve(undefined);
+        }
+      });
+      fireEvent.click(screen.getByRole("button", { name: /stop/i }));
+      await screen.findByText(/saved as/i);
+
+      // Start a fresh recording: the counter must not carry over the previous
+      // session's elapsed time.
+      invokeMock.mockImplementation((command: unknown) =>
+        command === "recording_state"
+          ? Promise.resolve({ state: "idle", path: null, recordedMs: 0 })
+          : Promise.resolve(undefined),
+      );
+      await startRecording();
+      pushStatus({ state: "recording", path: SAVED });
+
+      expect(screen.getByLabelText(/recording duration/i)).toHaveTextContent(
+        "00:00:00",
+      );
+    });
+
+    it("ignores a stale poll's recording_state response after a stop+restart", async () => {
+      // Regression for issue #10 follow-up: the 500ms poll can still be in
+      // flight when the user stops and immediately starts a new recording.
+      // Its stale response must not clobber the new session's fresh counter
+      // or status. `shouldAdvanceTime` lets the helpers' internal `waitFor`
+      // (which relies on real-feeling timers) still resolve under fake time.
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        let recordingStateCalls = 0;
+        let resolveStalePoll: ((value: unknown) => void) | null = null;
+        invokeMock.mockImplementation((command: unknown) => {
+          if (command === "recording_state") {
+            recordingStateCalls += 1;
+            // The second call is the poll fired while still on the first
+            // session; hold it open so it can resolve after the restart.
+            if (recordingStateCalls === 2) {
+              return new Promise((resolve) => {
+                resolveStalePoll = resolve;
+              });
+            }
+            return Promise.resolve({ state: "idle", path: null, recordedMs: 0 });
+          }
+          if (command === "stop_recording") return Promise.resolve({ path: SAVED });
+          return Promise.resolve(undefined);
+        });
+
+        render(<RecordPanel />);
+        await act(async () => {}); // flush the mount snapshot (call #1)
+
+        await startRecording();
+        pushStatus({ state: "recording", path: SAVED });
+
+        // Fire the poll (call #2); it stays pending.
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(500);
+        });
+        expect(recordingStateCalls).toBe(2);
+
+        // Stop, then immediately start a fresh recording while the stale poll
+        // is still unresolved.
+        fireEvent.click(screen.getByRole("button", { name: /stop/i }));
+        await screen.findByText(/saved as/i);
+        await startRecording(FOLDER, "second_tape");
+        pushStatus({ state: "recording", path: SAVED });
+
+        expect(screen.getByLabelText(/recording duration/i)).toHaveTextContent(
+          "00:00:00",
+        );
+
+        // The stale poll now resolves with the old session's data.
+        await act(async () => {
+          resolveStalePoll!({ state: "recording", path: SAVED, recordedMs: 65_000 });
+        });
+
+        // The new session's counter and status must be unaffected.
+        expect(screen.getByLabelText(/recording duration/i)).toHaveTextContent(
+          "00:00:00",
+        );
+        expect(screen.getByText("REC")).toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+});
+
+describe("formatDuration", () => {
+  it("formats milliseconds as HH:MM:SS, rounding down to whole seconds", () => {
+    expect(formatDuration(0)).toBe("00:00:00");
+    expect(formatDuration(999)).toBe("00:00:00");
+    expect(formatDuration(1_000)).toBe("00:00:01");
+    expect(formatDuration(65_000)).toBe("00:01:05");
+  });
+
+  it("renders an hour or more correctly", () => {
+    expect(formatDuration(3_600_000)).toBe("01:00:00");
+    expect(formatDuration(3_661_000)).toBe("01:01:01");
+    expect(formatDuration(10 * 3_600_000)).toBe("10:00:00");
+    // Hours beyond two digits still render correctly, just wider.
+    expect(formatDuration(100 * 3_600_000)).toBe("100:00:00");
   });
 });

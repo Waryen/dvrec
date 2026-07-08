@@ -27,7 +27,7 @@ describe("App shell", () => {
         case "transport_state":
           return Promise.resolve("stopped");
         case "recording_state":
-          return Promise.resolve({ state: "idle", path: null });
+          return Promise.resolve({ state: "idle", path: null, recordedMs: 0 });
         default:
           return Promise.resolve({ sources: [], activeId: null });
       }

@@ -148,6 +148,11 @@ pub enum RecordingLifecycle {
 pub struct RecordingSnapshot {
     pub state: RecordingLifecycle,
     pub path: Option<String>,
+    /// The actual recorded duration so far, in milliseconds (issue #10). Zero
+    /// while idle. Because `video_frame_index` does not advance while paused
+    /// or during signal loss (see [`Recorder::recorded_duration`]), this
+    /// already excludes paused time — no separate bookkeeping is needed.
+    pub recorded_ms: u64,
 }
 
 /// Emits recording status transitions to the UI. Boxed so the pipeline can hold
@@ -225,6 +230,19 @@ impl Recorder {
         self.paused
     }
 
+    /// The actual recorded duration so far (issue #10): `video_frame_index ×
+    /// the pinned standard's frame_interval`, or [`Duration::ZERO`] before the
+    /// first frame is written (`pinned` is `None`). Because the index does not
+    /// advance while paused or during signal loss, this already is the
+    /// recorded duration excluding paused time — no wall-clock bookkeeping is
+    /// needed, mirroring how the video timestamps ride the same grid.
+    pub(crate) fn recorded_duration(&self) -> Duration {
+        match self.pinned {
+            Some(pinned) => pinned.standard.frame_interval() * self.video_frame_index as u32,
+            None => Duration::ZERO,
+        }
+    }
+
     /// Sets the paused flag directly, with no status emission. Kept alongside
     /// [`Recorder::pause`]/[`Recorder::resume`] (which do emit) for tests and
     /// callers that manage their own status announcements.
@@ -289,7 +307,7 @@ impl Recorder {
         audio: &AudioFrame,
         standard: VideoStandard,
     ) -> Result<(), String> {
-        let pinned = match self.pinned {
+        match self.pinned {
             Some(pinned) => {
                 if pinned.standard != standard
                     || pinned.width != image.width
@@ -306,23 +324,22 @@ impl Recorder {
                         standard.label(),
                     ));
                 }
-                pinned
             }
             None => {
                 self.sink.begin(&self.path, image, standard)?;
-                let pinned = Pinned {
+                self.pinned = Some(Pinned {
                     standard,
                     width: image.width,
                     height: image.height,
-                };
-                self.pinned = Some(pinned);
-                pinned
+                });
             }
         };
         // Video rides the pinned frame grid: index × the pinned standard's
         // interval, so a later frame can never retroactively rescale past
-        // sample times.
-        let video_timestamp = pinned.standard.frame_interval() * self.video_frame_index as u32;
+        // sample times. `pinned` is `Some` at this point (set above if this is
+        // the first frame), so this is exactly `recorded_duration()`'s formula
+        // — reuse it instead of re-deriving it.
+        let video_timestamp = self.recorded_duration();
         self.sink.write_video(image, video_timestamp)?;
         // Audio rides the PCM it has actually written, independent of the video
         // clock. Each NTSC buffer carries a constant 1602 samples (33.375 ms),
@@ -1059,6 +1076,128 @@ mod tests {
             .expect_err("pausing an already-paused recording must error");
 
         assert!(error.contains("already paused"), "got: {error}");
+    }
+
+    #[test]
+    fn recorded_duration_is_zero_before_any_frame_is_written() {
+        // Issue #10: no frame has landed yet (pinned is None), so the counter
+        // must read zero rather than panicking or reading a stale index.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (_events, emit) = collector();
+        let recorder = Recorder::new(FakeSink::new(&log), path, emit);
+
+        assert_eq!(recorder.recorded_duration(), Duration::ZERO);
+    }
+
+    #[test]
+    fn recorded_duration_advances_by_frame_interval_per_written_frame() {
+        // Issue #10: the duration is video_frame_index × the pinned standard's
+        // frame_interval — the same grid the video timestamps ride. Drives
+        // frames one at a time (rather than `run_frames`, which stops — and so
+        // finalizes/detaches — the recording) so the snapshot is read while
+        // still recording.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller = controller_over(synth::clip(VideoStandard::Pal, &[[1, 2, 3]]));
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (_events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path, emit)
+            .expect("recording attaches");
+
+        let interval = VideoStandard::Pal.frame_interval();
+        for n in 1..=4u32 {
+            controller.next_event(&ticket);
+            assert_eq!(
+                controller.recording_snapshot().recorded_ms,
+                (interval * n).as_millis() as u64,
+                "after {n} written frames the duration is {n} × frame_interval",
+            );
+        }
+    }
+
+    #[test]
+    fn recorded_duration_does_not_advance_while_paused_and_resumes_after() {
+        // Issue #10: because the duration is derived from video_frame_index,
+        // and pause/resume is count-based (issue #9), the duration must freeze
+        // across a pause and resume advancing afterwards with no jump.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller = controller_over(synth::clip(VideoStandard::Pal, &[[1, 2, 3]]));
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (_events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path, emit)
+            .expect("recording attaches");
+
+        // Two frames recorded before the pause.
+        controller.next_event(&ticket);
+        controller.next_event(&ticket);
+        let interval = VideoStandard::Pal.frame_interval();
+        let before_pause = controller.recording_snapshot().recorded_ms;
+        assert_eq!(before_pause, (interval * 2).as_millis() as u64);
+
+        controller.pause_recording().expect("pauses a running recording");
+
+        // Frames pumped while paused must not advance the duration.
+        controller.next_event(&ticket);
+        controller.next_event(&ticket);
+        controller.next_event(&ticket);
+        assert_eq!(
+            controller.recording_snapshot().recorded_ms,
+            before_pause,
+            "the duration is frozen while paused",
+        );
+
+        controller.resume_recording().expect("resumes a paused recording");
+
+        // Two more frames recorded after resume.
+        controller.next_event(&ticket);
+        controller.next_event(&ticket);
+
+        assert_eq!(
+            controller.recording_snapshot().recorded_ms,
+            (interval * 4).as_millis() as u64,
+            "the duration resumes advancing after resume, with no jump across the pause",
+        );
+    }
+
+    #[test]
+    fn recording_snapshot_carries_recorded_duration_in_milliseconds() {
+        // Issue #10: the idle snapshot reports a zero duration, and once
+        // recording, recordedMs reflects the recorder's recorded_duration().
+        let controller = controller_over(synth::clip(VideoStandard::Pal, &[[1, 2, 3]]));
+        assert_eq!(
+            controller.recording_snapshot().recorded_ms,
+            0,
+            "an idle snapshot reports zero recorded duration",
+        );
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (_events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path, emit)
+            .expect("recording attaches");
+
+        // Driven one frame at a time (not `run_frames`, which stops — and so
+        // finalizes/detaches — the recording) so the snapshot is read while
+        // still recording.
+        controller.next_event(&ticket);
+        controller.next_event(&ticket);
+        controller.next_event(&ticket);
+
+        let interval = VideoStandard::Pal.frame_interval();
+        assert_eq!(
+            controller.recording_snapshot().recorded_ms,
+            (interval * 3).as_millis() as u64,
+        );
     }
 
     #[test]
