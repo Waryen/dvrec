@@ -13,5 +13,10 @@ ADR-0001.
 ## Consequences
 
 - Recording reuses the same decoded frames as preview — one decode, two consumers.
-- Cassette date/time (issue #11) is embedded at mux time from the VAUX metadata preserved per
-  ADR-0002; the embedding itself is a later slice, but the data path is reserved here.
+- Cassette date/time (issue #11) is embedded **after** mux time, not at it: the MF Sink Writer
+  offers no supported way to override the `mvhd`/`tkhd`/`mdhd` creation/modification times it
+  stamps with the wall clock at finalize. So the recorder patches the finished file in place
+  (`dv/recording/mp4_meta.rs`) — fixed-width overwrites of those timestamp fields only, validated
+  all-or-nothing before any write, and skipped harmlessly when there is no datetime or no `moov`.
+  The extraction side still rides the shared decode per ADR-0002 (one DV parse covers preview and
+  metadata, a stage above the `DvSource` port).
