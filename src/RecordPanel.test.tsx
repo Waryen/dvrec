@@ -73,7 +73,7 @@ describe("Record panel", () => {
     invokeMock.mockImplementation((command: unknown) => {
       switch (command) {
         case "recording_state":
-          return Promise.resolve({ state: "idle", path: null });
+          return Promise.resolve({ state: "idle", path: null, recordedMs: 0 });
         case "stop_recording":
           return Promise.resolve({ path: SAVED });
         default:
@@ -197,7 +197,7 @@ describe("Record panel", () => {
     invokeMock.mockImplementation((command: unknown) =>
       command === "start_recording"
         ? Promise.reject("File already exists: holiday_tape.mp4")
-        : Promise.resolve({ state: "idle", path: null }),
+        : Promise.resolve({ state: "idle", path: null, recordedMs: 0 }),
     );
     fireEvent.click(screen.getByRole("button", { name: /start recording/i }));
 
@@ -248,7 +248,7 @@ describe("Record panel", () => {
   it("syncs to the recording state from recording_state on mount", async () => {
     invokeMock.mockImplementation((command: unknown) =>
       command === "recording_state"
-        ? Promise.resolve({ state: "recording", path: SAVED })
+        ? Promise.resolve({ state: "recording", path: SAVED, recordedMs: 0 })
         : Promise.resolve(undefined),
     );
 
@@ -295,7 +295,7 @@ describe("Record panel", () => {
       if (command === "stop_recording")
         return Promise.reject("no recording is in progress");
       if (command === "recording_state")
-        return Promise.resolve({ state: "idle", path: null });
+        return Promise.resolve({ state: "idle", path: null, recordedMs: 0 });
       return Promise.resolve(undefined);
     });
     fireEvent.click(screen.getByRole("button", { name: /stop/i }));
@@ -319,7 +319,7 @@ describe("Record panel", () => {
     invokeMock.mockImplementation((command: unknown) => {
       if (command === "stop_recording") return Promise.reject("transient failure");
       if (command === "recording_state")
-        return Promise.resolve({ state: "recording", path: SAVED });
+        return Promise.resolve({ state: "recording", path: SAVED, recordedMs: 0 });
       return Promise.resolve(undefined);
     });
     fireEvent.click(screen.getByRole("button", { name: /stop/i }));
@@ -410,7 +410,7 @@ describe("Record panel", () => {
   it("syncs to the paused state from recording_state on mount", async () => {
     invokeMock.mockImplementation((command: unknown) =>
       command === "recording_state"
-        ? Promise.resolve({ state: "paused", path: SAVED })
+        ? Promise.resolve({ state: "paused", path: SAVED, recordedMs: 0 })
         : Promise.resolve(undefined),
     );
 
@@ -595,6 +595,70 @@ describe("Record panel", () => {
       expect(screen.getByLabelText(/recording duration/i)).toHaveTextContent(
         "00:00:00",
       );
+    });
+
+    it("ignores a stale poll's recording_state response after a stop+restart", async () => {
+      // Regression for issue #10 follow-up: the 500ms poll can still be in
+      // flight when the user stops and immediately starts a new recording.
+      // Its stale response must not clobber the new session's fresh counter
+      // or status. `shouldAdvanceTime` lets the helpers' internal `waitFor`
+      // (which relies on real-feeling timers) still resolve under fake time.
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        let recordingStateCalls = 0;
+        let resolveStalePoll: ((value: unknown) => void) | null = null;
+        invokeMock.mockImplementation((command: unknown) => {
+          if (command === "recording_state") {
+            recordingStateCalls += 1;
+            // The second call is the poll fired while still on the first
+            // session; hold it open so it can resolve after the restart.
+            if (recordingStateCalls === 2) {
+              return new Promise((resolve) => {
+                resolveStalePoll = resolve;
+              });
+            }
+            return Promise.resolve({ state: "idle", path: null, recordedMs: 0 });
+          }
+          if (command === "stop_recording") return Promise.resolve({ path: SAVED });
+          return Promise.resolve(undefined);
+        });
+
+        render(<RecordPanel />);
+        await act(async () => {}); // flush the mount snapshot (call #1)
+
+        await startRecording();
+        pushStatus({ state: "recording", path: SAVED });
+
+        // Fire the poll (call #2); it stays pending.
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(500);
+        });
+        expect(recordingStateCalls).toBe(2);
+
+        // Stop, then immediately start a fresh recording while the stale poll
+        // is still unresolved.
+        fireEvent.click(screen.getByRole("button", { name: /stop/i }));
+        await screen.findByText(/saved as/i);
+        await startRecording(FOLDER, "second_tape");
+        pushStatus({ state: "recording", path: SAVED });
+
+        expect(screen.getByLabelText(/recording duration/i)).toHaveTextContent(
+          "00:00:00",
+        );
+
+        // The stale poll now resolves with the old session's data.
+        await act(async () => {
+          resolveStalePoll!({ state: "recording", path: SAVED, recordedMs: 65_000 });
+        });
+
+        // The new session's counter and status must be unaffected.
+        expect(screen.getByLabelText(/recording duration/i)).toHaveTextContent(
+          "00:00:00",
+        );
+        expect(screen.getByText("REC")).toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });

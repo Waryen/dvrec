@@ -67,14 +67,27 @@ function RecordPanel() {
 
   const isActive = status !== "idle";
 
+  // Applies a `recording_state` snapshot to the panel's status and duration
+  // counter together, so every caller — mount, poll, and the pause/resume/stop
+  // error-recovery re-syncs — keeps both in sync from one place. Every async
+  // application of a snapshot must be guarded against a superseded session:
+  // capture `sessionRef.current` when the request is dispatched and pass it
+  // back here, so a response that resolves after a Stop/Start race (e.g. a
+  // 500ms poll still in flight when the user stops and immediately starts a
+  // new recording) is dropped rather than clobbering the new session's
+  // status/counter with stale data.
+  function applySnapshot(session: number, snapshot: RecordingSnapshot) {
+    if (session !== sessionRef.current) return;
+    setStatus(snapshot.state);
+    setRecordedMs(snapshot.recordedMs);
+  }
+
   useEffect(() => {
+    const session = sessionRef.current;
     invoke<RecordingSnapshot>("recording_state")
-      .then((snapshot) => {
-        setStatus(snapshot.state);
-        // So a panel remounted mid-recording shows the right elapsed time
-        // immediately, not just after the first poll.
-        setRecordedMs(snapshot.recordedMs ?? 0);
-      })
+      // So a panel remounted mid-recording shows the right elapsed time
+      // immediately, not just after the first poll.
+      .then((snapshot) => applySnapshot(session, snapshot))
       .catch((e) => setError(String(e)));
   }, []);
 
@@ -89,11 +102,9 @@ function RecordPanel() {
   useEffect(() => {
     if (!isActive) return;
     const id = setInterval(() => {
+      const session = sessionRef.current;
       invoke<RecordingSnapshot>("recording_state")
-        .then((snapshot) => {
-          setStatus(snapshot.state);
-          setRecordedMs(snapshot.recordedMs ?? 0);
-        })
+        .then((snapshot) => applySnapshot(session, snapshot))
         .catch(() => {});
     }, 500);
     return () => clearInterval(id);
@@ -158,6 +169,7 @@ function RecordPanel() {
     // Supersede the session first so any `stopped` the backend already queued on
     // the old channel is ignored; the resolved path is the confirmation's truth.
     sessionRef.current += 1;
+    const session = sessionRef.current;
     try {
       const { path } = await invoke<{ path: string }>("stop_recording");
       setStatus("idle");
@@ -166,15 +178,14 @@ function RecordPanel() {
     } catch (e) {
       // Stop can reject because the backend already finalized (teardown raced
       // ahead of our click) — the local flag is not authoritative. Re-sync from
-      // the snapshot: if it is idle, transition out of REC/PAUSED instead of
-      // staying stuck; only surface the error if the backend still thinks it
-      // is active.
+      // the snapshot via applySnapshot (which re-syncs recordedMs too, and is
+      // itself guarded against a session change while the re-sync was in
+      // flight); only surface the error if the backend still thinks it is
+      // active and this is still the current session.
       try {
         const snapshot = await invoke<RecordingSnapshot>("recording_state");
-        if (snapshot.state === "idle") {
-          setStatus("idle");
-        } else {
-          setStatus(snapshot.state);
+        applySnapshot(session, snapshot);
+        if (snapshot.state !== "idle" && session === sessionRef.current) {
           setError(String(e));
         }
       } catch {
@@ -184,6 +195,7 @@ function RecordPanel() {
   }
 
   async function pauseRecording() {
+    const session = sessionRef.current;
     try {
       await invoke("pause_recording");
       setError(null);
@@ -192,10 +204,11 @@ function RecordPanel() {
       setError(String(e));
       // Re-sync from the snapshot, mirroring stopRecording's robustness: the
       // backend may already have moved on (or rejected transiently) by the
-      // time this settles.
+      // time this settles. applySnapshot re-syncs recordedMs too and guards
+      // against a superseded session.
       try {
         const snapshot = await invoke<RecordingSnapshot>("recording_state");
-        setStatus(snapshot.state);
+        applySnapshot(session, snapshot);
       } catch {
         // Leave status as-is; the error is already surfaced.
       }
@@ -203,6 +216,7 @@ function RecordPanel() {
   }
 
   async function resumeRecording() {
+    const session = sessionRef.current;
     try {
       await invoke("resume_recording");
       setError(null);
@@ -211,7 +225,7 @@ function RecordPanel() {
       setError(String(e));
       try {
         const snapshot = await invoke<RecordingSnapshot>("recording_state");
-        setStatus(snapshot.state);
+        applySnapshot(session, snapshot);
       } catch {
         // Leave status as-is; the error is already surfaced.
       }
