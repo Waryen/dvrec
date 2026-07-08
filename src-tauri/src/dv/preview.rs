@@ -6,6 +6,7 @@
 //! [`PreviewStatus`] transitions (geometry, signal loss, teardown) so the UI
 //! renders signal loss as a state instead of freezing on a stale frame.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,6 +17,10 @@ use serde::Serialize;
 use super::audio::{AudioFrame, DvAudioDecoder};
 use super::decoder::RgbImage;
 use super::pacing::FramePacer;
+use super::recording::{
+    Recorder, RecordingLifecycle, RecordingOutcome, RecordingSink, RecordingSnapshot,
+    RecordingStatusEmit,
+};
 use super::{DvDecoder, DvSignal, DvSource, TransportCommand, TransportState, VideoStandard};
 
 /// Encodes a decoded frame as JPEG bytes for the preview stream.
@@ -104,6 +109,15 @@ pub struct PreviewController {
     running: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     pipeline: Arc<Mutex<Pipeline>>,
+    /// The attached recording session (issue #8), on its *own* lock rather than
+    /// inside `pipeline` (ADR-0004 tee). The decode runs under the pipeline
+    /// lock, which is then released before the frame is teed into the sink
+    /// under only this lock — so the two blocking Media Foundation round-trips
+    /// per frame (and a seconds-long finalize on a write error) never stall the
+    /// IPC commands (`transport_command`, `recording_state`, `stop_recording`,
+    /// `select_dv_source`) that contend on the pipeline lock. The two locks are
+    /// never held at once, so there is no ordering hazard.
+    recording: Arc<Mutex<Option<Recorder>>>,
 }
 
 impl PreviewController {
@@ -123,6 +137,7 @@ impl PreviewController {
                 decoder,
                 audio_decoder,
             })),
+            recording: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -137,8 +152,13 @@ impl PreviewController {
         Some(PreviewTicket { generation })
     }
 
+    /// Stops the preview. Stopping is a deterministic, user-intent teardown, so
+    /// it also finalizes any attached recording into a complete file — a
+    /// recording must never silently ride across a stop/restart of the preview
+    /// it depends on. The finalize runs outside the pipeline lock.
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
+        self.finalize_attached();
     }
 
     /// Teardown from inside a streaming loop (its channel closed): stops the
@@ -159,17 +179,26 @@ impl PreviewController {
     }
 
     /// Swaps the selected source into the pipeline; a running preview switches
-    /// to it on the next frame.
+    /// to it on the next frame. A source change ends any in-progress recording
+    /// cleanly first (issue #8): the new source may differ in standard or
+    /// geometry, which the pinned encoder cannot accept, so we finalize the
+    /// current file rather than corrupt it by feeding wrong-size buffers. The
+    /// finalize runs before the pipeline lock is taken (the two locks are never
+    /// held at once).
     pub fn set_source(&self, source: Box<dyn DvSource + Send>) {
+        self.finalize_attached();
         let mut pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
         pipeline.source = Some(source);
     }
 
     /// Empties the source slot (the active source disappeared) and stops the
-    /// preview so it doesn't sit frozen on a stale frame.
+    /// preview so it doesn't sit frozen on a stale frame. `stop` finalizes any
+    /// attached recording, so losing the source closes the file cleanly.
     pub fn clear_source(&self) {
-        let mut pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
-        pipeline.source = None;
+        {
+            let mut pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
+            pipeline.source = None;
+        }
         self.stop();
     }
 
@@ -198,31 +227,156 @@ impl PreviewController {
 
     /// Polls the pipeline for the ticket's next event: a decoded frame,
     /// explicit signal loss, or teardown (stopped / no source / stale ticket).
+    ///
+    /// The source read + decode happen under the pipeline lock, which is then
+    /// released *before* the frame is teed into the recording sink — the tee's
+    /// two blocking Media Foundation round-trips (and a slow finalize on a write
+    /// error) must not stall the IPC commands that contend on the pipeline lock.
     pub fn next_event(&self, ticket: &PreviewTicket) -> PreviewEvent {
         if !self.is_running() || !self.owns(ticket) {
             return PreviewEvent::Stopped;
         }
-        let mut pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
-        let Some(source) = pipeline.source.as_mut() else {
-            return PreviewEvent::Stopped;
-        };
-        match source.next_signal() {
-            DvSignal::NoSignal => PreviewEvent::NoSignal,
-            DvSignal::Frame(frame) => {
-                let image = pipeline.decoder.decode(&frame);
-                let audio = pipeline.audio_decoder.decode(&frame);
-                // The decoded geometry outranks the raw byte length: it also
-                // classifies pre-decoded envelopes (Firewire spike), whose
-                // frame size matches no raw DV standard.
-                let standard = VideoStandard::of_image(&image)
-                    .or_else(|| VideoStandard::of_frame(&frame))
-                    .unwrap_or(VideoStandard::Pal);
-                PreviewEvent::Frame {
-                    jpeg: encode_jpeg(&image),
-                    standard,
-                    audio,
+        // Decode under the pipeline lock, then drop it before touching the sink.
+        let decoded = {
+            let mut pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
+            let Some(source) = pipeline.source.as_mut() else {
+                return PreviewEvent::Stopped;
+            };
+            match source.next_signal() {
+                DvSignal::NoSignal => None,
+                DvSignal::Frame(frame) => {
+                    let image = pipeline.decoder.decode(&frame);
+                    let audio = pipeline.audio_decoder.decode(&frame);
+                    // The decoded geometry outranks the raw byte length: it also
+                    // classifies pre-decoded envelopes (Firewire spike), whose
+                    // frame size matches no raw DV standard.
+                    let standard = VideoStandard::of_image(&image)
+                        .or_else(|| VideoStandard::of_frame(&frame))
+                        .unwrap_or(VideoStandard::Pal);
+                    Some((image, audio, standard))
                 }
             }
+        };
+        let Some((image, audio, standard)) = decoded else {
+            return PreviewEvent::NoSignal;
+        };
+        let jpeg = encode_jpeg(&image);
+        // Tee the same decoded frame into the recording sink (ADR-0004): one
+        // decode feeds both preview and recording. A write failure detaches the
+        // recorder (it has already reported the error); the failed recorder is
+        // then finalized *outside* the lock via `abandon`, so the blocking sink
+        // finalize can't stall an IPC command. The preview stream is unaffected.
+        let failed = {
+            let mut recording = self.recording.lock().expect("recording lock poisoned");
+            let broke = recording
+                .as_mut()
+                .is_some_and(|recorder| recorder.write(&image, &audio, standard).is_break());
+            if broke {
+                recording.take()
+            } else {
+                None
+            }
+        };
+        if let Some(recorder) = failed {
+            recorder.abandon();
+        }
+        PreviewEvent::Frame {
+            jpeg,
+            standard,
+            audio,
+        }
+    }
+
+    /// Attaches a recording sink to the running pipeline (issue #8): the decode
+    /// loop tees each frame into it. Recording rides on the capture stream, so
+    /// it requires an active source and a running preview — otherwise there are
+    /// no frames to record, and we refuse with a message the UI can show rather
+    /// than opening a file that never fills. Refuses a second concurrent
+    /// recording. On success the sink is armed and `recording` status emitted.
+    pub fn attach_recording(
+        &self,
+        sink: Box<dyn RecordingSink>,
+        path: PathBuf,
+        emit: RecordingStatusEmit,
+    ) -> Result<(), String> {
+        if !self.is_running() {
+            return Err("Start the preview before recording".into());
+        }
+        {
+            let pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
+            if pipeline.source.is_none() {
+                return Err("no DV source selected — scan for sources and select one".into());
+            }
+        }
+        let mut recording = self.recording.lock().expect("recording lock poisoned");
+        if recording.is_some() {
+            return Err("a recording is already in progress".into());
+        }
+        let mut recorder = Recorder::new(sink, path, emit);
+        recorder.announce();
+        *recording = Some(recorder);
+        Ok(())
+    }
+
+    /// Stops an in-progress recording: detaches the sink and finalizes it into a
+    /// complete file, returning where it landed. Errors when nothing is
+    /// recording, or when the finalize fails / no frame was ever captured (the
+    /// error is surfaced to the caller and on the status channel). The sink is
+    /// finalized *outside* the recording lock so a slow mux finalize does not
+    /// stall the preview or the IPC commands.
+    pub fn stop_recording(&self) -> Result<RecordingOutcome, String> {
+        let recorder = self
+            .recording
+            .lock()
+            .expect("recording lock poisoned")
+            .take();
+        match recorder {
+            Some(recorder) => recorder.finish().map(|path| RecordingOutcome { path }),
+            None => Err("no recording is in progress".into()),
+        }
+    }
+
+    /// Finalizes any attached recording, taking it under the recording lock and
+    /// finishing it outside so a slow mux finalize does not stall a lock IPC
+    /// commands take. A no-op when nothing is recording. Used by the
+    /// deterministic teardowns (`stop`, `set_source`, `clear_source`).
+    fn finalize_attached(&self) {
+        let recorder = self
+            .recording
+            .lock()
+            .expect("recording lock poisoned")
+            .take();
+        if let Some(recorder) = recorder {
+            let _ = recorder.finish();
+        }
+    }
+
+    /// Finalizes an in-progress recording as a *streaming loop* tears down
+    /// (closed channel, observed stop), but only when the exiting loop still
+    /// owns the current generation. A stale detached loop — one whose preview
+    /// was stopped and restarted, possibly with a fresh recording now attached
+    /// under the new generation — must not finalize its successor's recording,
+    /// so it skips the finalize entirely (issue #8). A no-op when nothing is
+    /// recording.
+    pub fn finalize_recording(&self, ticket: &PreviewTicket) {
+        if self.owns(ticket) {
+            self.finalize_attached();
+        }
+    }
+
+    /// The current recording lifecycle, so the UI can render the right state on
+    /// load.
+    pub fn recording_snapshot(&self) -> RecordingSnapshot {
+        let recording = self.recording.lock().expect("recording lock poisoned");
+        match recording.as_ref() {
+            Some(recorder) => RecordingSnapshot {
+                state: RecordingLifecycle::Recording,
+                path: Some(recorder.path()),
+            },
+            None => RecordingSnapshot {
+                state: RecordingLifecycle::Idle,
+                path: None,
+            },
         }
     }
 }
@@ -266,6 +420,16 @@ pub fn run_preview_stream(
     let mut pacer = FramePacer::new(VideoStandard::Pal.frame_interval());
     let mut last_status: Option<PreviewStatus> = None;
     let mut last_emit = now();
+    // One exit shape for every teardown path, so a future path can't forget to
+    // close out the recording. `finalize_recording` is generation-scoped, so a
+    // stale loop's exit never finalizes its successor's recording; `release`
+    // (channel-closed paths only) is likewise a no-op for a stale ticket.
+    let teardown = |release: bool| {
+        controller.finalize_recording(ticket);
+        if release {
+            controller.release(ticket);
+        }
+    };
     loop {
         let event = controller.next_event(ticket);
         let status = match &event {
@@ -281,14 +445,18 @@ pub fn run_preview_stream(
             && now().saturating_duration_since(last_emit) >= NO_SIGNAL_LIVENESS_INTERVAL;
         if is_transition || liveness_due {
             if emit(StreamMessage::Status(status.clone())).is_err() {
-                controller.release(ticket);
+                teardown(true);
                 return;
             }
             last_status = Some(status);
             last_emit = now();
         }
         match event {
-            PreviewEvent::Stopped => return,
+            PreviewEvent::Stopped => {
+                // The stream is ending; close out any recording riding on it.
+                teardown(false);
+                return;
+            }
             PreviewEvent::NoSignal => {
                 // Keep polling for recovery at frame cadence — losing the
                 // signal must not turn the loop into a busy spin.
@@ -301,14 +469,14 @@ pub fn run_preview_stream(
             } => {
                 pacer.set_interval(standard.frame_interval());
                 if emit(StreamMessage::Frame(jpeg)).is_err() {
-                    controller.release(ticket);
+                    teardown(true);
                     return;
                 }
                 // The frame's audio rides alongside it, so the webview plays it
                 // paced by the same real-time loop the video is (ADR-0007) —
                 // A/V stay aligned without a shared clock.
                 if emit(StreamMessage::Audio(audio.to_le_bytes())).is_err() {
-                    controller.release(ticket);
+                    teardown(true);
                     return;
                 }
                 last_emit = now();

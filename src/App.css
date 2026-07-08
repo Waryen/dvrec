@@ -322,9 +322,223 @@ h1 {
   color: #b3261e;
 }
 
+.record-panel {
+  display: grid;
+  grid-template-columns: 1fr 300px;
+  border: 1px solid rgba(128, 128, 128, 0.25);
+  border-radius: 14px;
+  overflow: hidden;
+  text-align: left;
+}
+
+.output-pane {
+  padding: 0.75em 1em;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6em;
+}
+
+.output-header {
+  font-size: 0.8em;
+  letter-spacing: 0.08em;
+  opacity: 0.75;
+  margin-bottom: 0.1em;
+}
+
+.output-title {
+  font-weight: 600;
+}
+
+.output-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25em;
+}
+
+.output-label {
+  font-size: 0.78em;
+  opacity: 0.7;
+}
+
+.output-folder {
+  display: flex;
+  gap: 0.5em;
+}
+
+.output-folder-input {
+  flex: 1;
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.85em;
+  padding: 0.4em 0.6em;
+  border: 1px solid rgba(128, 128, 128, 0.35);
+  border-radius: 6px;
+  background: rgba(128, 128, 128, 0.08);
+  color: inherit;
+}
+
+.output-browse {
+  flex: none;
+  padding: 0.4em 0.9em;
+  border: 1px solid rgba(128, 128, 128, 0.35);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 0.85em;
+  cursor: pointer;
+}
+
+.output-browse:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.output-filename {
+  display: flex;
+  align-items: stretch;
+  border: 1px solid rgba(128, 128, 128, 0.35);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.output-filename:focus-within {
+  border-color: #26477a;
+  box-shadow: 0 0 0 3px rgba(38, 71, 122, 0.12);
+}
+
+.output-filename-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 0.9em;
+  padding: 0.4em 0.6em;
+  outline: none;
+}
+
+.output-filename-input:disabled {
+  opacity: 0.6;
+}
+
+.output-suffix {
+  flex: none;
+  display: flex;
+  align-items: center;
+  padding: 0 0.6em;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.85em;
+  background: rgba(128, 128, 128, 0.12);
+  opacity: 0.75;
+}
+
+.output-format {
+  padding: 0.4em 0.6em;
+  border: 1px solid rgba(128, 128, 128, 0.35);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 0.9em;
+}
+
+.recording-pane {
+  padding: 0.75em 1em;
+  border-left: 1px solid rgba(128, 128, 128, 0.25);
+  background: rgba(128, 128, 128, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 0.6em;
+}
+
+.recording-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.8em;
+  letter-spacing: 0.08em;
+  opacity: 0.75;
+}
+
+.recording-title {
+  font-weight: 600;
+}
+
+.recording-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35em;
+  padding: 0.15em 0.55em;
+  border-radius: 999px;
+  font-size: 0.72em;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: #fff;
+  background: #838c98;
+}
+
+.recording-pill-live {
+  background: #e5484d;
+}
+
+.recording-dot {
+  width: 0.5em;
+  height: 0.5em;
+  border-radius: 50%;
+  background: #fff;
+}
+
+.recording-action {
+  padding: 0.6em 0.9em;
+  border-radius: 8px;
+  border: none;
+  color: #fff;
+  font-size: 0.95em;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.recording-start {
+  background: #e5484d;
+}
+
+.recording-start:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.recording-stop {
+  background: linear-gradient(160deg, #2a4d83, #15294a);
+}
+
+.recording-saved {
+  margin: 0;
+  font-size: 0.8em;
+  opacity: 0.75;
+  word-break: break-all;
+}
+
+.recording-error {
+  margin: 0;
+  font-size: 0.8em;
+  color: #b3261e;
+  word-break: break-all;
+}
+
 @media (prefers-color-scheme: dark) {
   :root {
     color: #f6f6f6;
     background-color: #2f2f2f;
+  }
+
+  .output-folder-input {
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .output-suffix {
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  .recording-pane {
+    background: rgba(255, 255, 255, 0.04);
   }
 }

@@ -7,6 +7,10 @@ use tauri::ipc::{Channel, InvokeResponseBody};
 pub mod dv;
 
 use dv::preview::{run_preview_stream, ChannelClosed, PreviewController, StreamMessage};
+use dv::recording::{
+    resolve_output_path, ProductionSinkFactory, RecordingOutcome, RecordingSinkFactory,
+    RecordingSnapshot, RecordingStatusEvent,
+};
 use dv::sources::{SourceRegistry, SourcesSnapshot};
 use dv::{TransportCommand, TransportState};
 
@@ -18,6 +22,12 @@ struct PreviewState {
 
 /// Holds the source registry behind the scan/select commands.
 struct SourcesState(Mutex<SourceRegistry>);
+
+/// Holds the factory that builds recording sinks; injected so the production
+/// Media Foundation sink (Windows-only) can be swapped for a fake in tests.
+struct RecordingState {
+    factory: Box<dyn RecordingSinkFactory>,
+}
 
 /// Rescans for DV sources and returns the detected list plus the active
 /// selection (the registry reconciles both — see `SourceRegistry::scan`).
@@ -88,10 +98,64 @@ fn start_preview(
     Ok(())
 }
 
-/// Stops preview; the streaming thread observes the flag and tears down.
+/// Stops preview; the streaming thread observes the flag and tears down. Any
+/// recording riding on the stream is finalized by the loop as it exits.
 #[tauri::command]
 fn stop_preview(state: tauri::State<'_, PreviewState>) {
     state.controller.stop();
+}
+
+/// Starts recording the captured stream to an MP4 file (issue #8). Validates
+/// the destination (folder must exist and be writable; name must be legal and
+/// not already taken — no overwrite), builds a sink, and attaches it to the
+/// running preview, which tees each decoded frame into it (ADR-0004, one decode
+/// two consumers). Recording requires a running preview: it rides on the frames
+/// the preview is already pulling, so `start_preview` must have been called.
+/// `on_status` carries the `recording` / `stopped` / `error` transitions; the
+/// `recording` event is emitted synchronously on success.
+#[tauri::command]
+fn start_recording(
+    destination_folder: String,
+    file_name: String,
+    on_status: Channel<RecordingStatusEvent>,
+    preview: tauri::State<'_, PreviewState>,
+    recording: tauri::State<'_, RecordingState>,
+) -> Result<(), String> {
+    // `resolve_output_path` claims the file eagerly (create_new), which reserves
+    // the name against the sink's lazy first-frame open. If we then fail to
+    // build or attach the sink, remove that placeholder so a failed start
+    // doesn't leave an orphaned empty file behind.
+    let path = resolve_output_path(&destination_folder, &file_name)?;
+    let attached = (|| {
+        let sink = recording.factory.create_sink()?;
+        let emit = move |event: RecordingStatusEvent| {
+            // A closed status channel just means the UI went away; the recording
+            // itself is unaffected and still finalizes on stop/teardown.
+            let _ = on_status.send(event);
+        };
+        preview
+            .controller
+            .attach_recording(sink, path.clone(), Box::new(emit))
+    })();
+    if attached.is_err() {
+        let _ = std::fs::remove_file(&path);
+    }
+    attached
+}
+
+/// Stops the in-progress recording and finalizes the file, returning where it
+/// landed. Errors when nothing is recording. A `stopped` status is emitted on
+/// the recording's status channel as it finalizes.
+#[tauri::command]
+fn stop_recording(preview: tauri::State<'_, PreviewState>) -> Result<RecordingOutcome, String> {
+    preview.controller.stop_recording()
+}
+
+/// Reports whether a recording is in progress (and to where), so the UI can
+/// render the right state on load.
+#[tauri::command]
+fn recording_state(preview: tauri::State<'_, PreviewState>) -> RecordingSnapshot {
+    preview.controller.recording_snapshot()
 }
 
 /// Drives the active source's tape transport — play, pause, stop, fast-forward,
@@ -151,14 +215,21 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(PreviewState { controller })
         .manage(SourcesState(Mutex::new(registry)))
+        .manage(RecordingState {
+            factory: Box::new(ProductionSinkFactory),
+        })
         .invoke_handler(tauri::generate_handler![
             get_app_info,
             scan_dv_sources,
             select_dv_source,
             start_preview,
             stop_preview,
+            start_recording,
+            stop_recording,
+            recording_state,
             transport_command,
             transport_state
         ])

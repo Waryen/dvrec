@@ -1,0 +1,366 @@
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import RecordPanel from "./RecordPanel";
+
+// Hoisted so the (hoisted) vi.mock factories below can reference them.
+const { invokeMock, openMock, MockChannel } = vi.hoisted(() => {
+  // A stand-in for Tauri's IPC Channel that lets tests push status events.
+  class MockChannel {
+    onmessage: (message: unknown) => void = () => {};
+    static instances: MockChannel[] = [];
+    constructor() {
+      MockChannel.instances.push(this);
+    }
+  }
+  return { invokeMock: vi.fn(), openMock: vi.fn(), MockChannel };
+});
+
+// startRecording opens exactly one status channel per session.
+const statusChannel = () =>
+  MockChannel.instances[MockChannel.instances.length - 1];
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => invokeMock(...args),
+  Channel: MockChannel,
+}));
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: (...args: unknown[]) => openMock(...args),
+}));
+
+const FOLDER = "/home/user/Videos";
+const SAVED = "/home/user/Videos/holiday_tape.mp4";
+
+function pushStatus(status: unknown) {
+  act(() => {
+    statusChannel().onmessage(status);
+  });
+}
+
+async function chooseFolder(folder = FOLDER) {
+  openMock.mockResolvedValue(folder);
+  fireEvent.click(screen.getByRole("button", { name: /browse/i }));
+  await screen.findByDisplayValue(folder);
+}
+
+function typeFileName(name = "holiday_tape") {
+  fireEvent.change(screen.getByLabelText(/file name/i), {
+    target: { value: name },
+  });
+}
+
+// Fill both output fields and click Start, awaiting the start_recording call so
+// its resolved promise flushes inside act().
+async function startRecording(folder = FOLDER, name = "holiday_tape") {
+  await chooseFolder(folder);
+  typeFileName(name);
+  fireEvent.click(screen.getByRole("button", { name: /start recording/i }));
+  await waitFor(() =>
+    expect(invokeMock).toHaveBeenCalledWith(
+      "start_recording",
+      expect.objectContaining({
+        destinationFolder: folder,
+        fileName: name,
+        onStatus: expect.any(MockChannel),
+      }),
+    ),
+  );
+}
+
+describe("Record panel", () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    invokeMock.mockImplementation((command: unknown) => {
+      switch (command) {
+        case "recording_state":
+          return Promise.resolve({ state: "idle", path: null });
+        case "stop_recording":
+          return Promise.resolve({ path: SAVED });
+        default:
+          return Promise.resolve(undefined);
+      }
+    });
+    openMock.mockReset();
+    MockChannel.instances = [];
+  });
+
+  it("renders the output fields and a READY pill", async () => {
+    render(<RecordPanel />);
+
+    expect(await screen.findByText("OUTPUT")).toBeInTheDocument();
+    // Destination folder starts empty with a Browse button.
+    expect(screen.getByLabelText(/destination folder/i)).toHaveValue("");
+    expect(screen.getByRole("button", { name: /browse/i })).toBeInTheDocument();
+    // File name field and a fixed .mp4 suffix.
+    expect(screen.getByLabelText(/file name/i)).toBeInTheDocument();
+    expect(screen.getByText(".mp4")).toBeInTheDocument();
+    // Format defaults to MP4; the other codecs are present but disabled.
+    const format = screen.getByLabelText(/format/i);
+    expect(format).toHaveValue("mp4");
+    expect(screen.getByRole("option", { name: /MP4/i })).toBeEnabled();
+    for (const codec of [/AVI/i, /MOV/i, /MKV/i]) {
+      expect(screen.getByRole("option", { name: codec })).toBeDisabled();
+    }
+    // Idle status pill.
+    expect(screen.getByText("READY")).toBeInTheDocument();
+    expect(screen.queryByText("REC")).toBeNull();
+  });
+
+  it("opens a folder picker and shows the chosen folder; cancel leaves it unchanged", async () => {
+    render(<RecordPanel />);
+    await screen.findByRole("button", { name: /browse/i });
+
+    openMock.mockResolvedValue(FOLDER);
+    fireEvent.click(screen.getByRole("button", { name: /browse/i }));
+
+    expect(openMock).toHaveBeenCalledWith({ directory: true });
+    expect(await screen.findByDisplayValue(FOLDER)).toBeInTheDocument();
+
+    // Cancelling the dialog (null) leaves the previous folder in place.
+    openMock.mockResolvedValue(null);
+    fireEvent.click(screen.getByRole("button", { name: /browse/i }));
+    await waitFor(() => expect(openMock).toHaveBeenCalledTimes(2));
+    expect(screen.getByDisplayValue(FOLDER)).toBeInTheDocument();
+  });
+
+  it("disables Start until a folder and a file name are both present", async () => {
+    render(<RecordPanel />);
+    await screen.findByRole("button", { name: /start recording/i });
+
+    expect(
+      screen.getByRole("button", { name: /start recording/i }),
+    ).toBeDisabled();
+
+    await chooseFolder();
+    // Folder alone is not enough.
+    expect(
+      screen.getByRole("button", { name: /start recording/i }),
+    ).toBeDisabled();
+
+    typeFileName();
+    expect(
+      screen.getByRole("button", { name: /start recording/i }),
+    ).toBeEnabled();
+
+    // Whitespace-only name does not count.
+    typeFileName("   ");
+    expect(
+      screen.getByRole("button", { name: /start recording/i }),
+    ).toBeDisabled();
+  });
+
+  it("starts recording and switches to the recording state on the recording event", async () => {
+    render(<RecordPanel />);
+    await screen.findByRole("button", { name: /start recording/i });
+
+    await startRecording();
+
+    // The recording only actually begins once the backend says so.
+    pushStatus({ state: "recording", path: SAVED });
+
+    expect(screen.getByText("REC")).toBeInTheDocument();
+    expect(screen.queryByText("READY")).toBeNull();
+    expect(screen.getByRole("button", { name: /stop/i })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /start recording/i }),
+    ).toBeNull();
+    // Output fields are locked while recording.
+    expect(screen.getByLabelText(/file name/i)).toBeDisabled();
+    expect(screen.getByRole("button", { name: /browse/i })).toBeDisabled();
+    expect(screen.getByLabelText(/format/i)).toBeDisabled();
+  });
+
+  it("stops recording and shows the saved confirmation", async () => {
+    render(<RecordPanel />);
+    await screen.findByRole("button", { name: /start recording/i });
+    await startRecording();
+    pushStatus({ state: "recording", path: SAVED });
+
+    fireEvent.click(screen.getByRole("button", { name: /stop/i }));
+
+    expect(invokeMock).toHaveBeenCalledWith("stop_recording");
+    const saved = await screen.findByText(/saved as/i);
+    expect(saved).toHaveTextContent(SAVED);
+    expect(screen.getByText("READY")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /start recording/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText(/file name/i)).toBeEnabled();
+  });
+
+  it("shows a start error and stays idle when start_recording rejects", async () => {
+    render(<RecordPanel />);
+    await screen.findByRole("button", { name: /start recording/i });
+    await chooseFolder();
+    typeFileName();
+
+    invokeMock.mockImplementation((command: unknown) =>
+      command === "start_recording"
+        ? Promise.reject("File already exists: holiday_tape.mp4")
+        : Promise.resolve({ state: "idle", path: null }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /start recording/i }));
+
+    expect(await screen.findByText(/File already exists/i)).toBeInTheDocument();
+    // Verbatim error, still idle, fields re-enabled.
+    expect(screen.getByText("READY")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /start recording/i }),
+    ).toBeEnabled();
+    expect(screen.getByLabelText(/file name/i)).toBeEnabled();
+  });
+
+  it("returns to idle and shows the message on an error status event", async () => {
+    render(<RecordPanel />);
+    await screen.findByRole("button", { name: /start recording/i });
+    await startRecording();
+    pushStatus({ state: "recording", path: SAVED });
+    expect(screen.getByText("REC")).toBeInTheDocument();
+
+    pushStatus({ state: "error", message: "capture stream stopped" });
+
+    expect(
+      await screen.findByText(/capture stream stopped/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText("READY")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /start recording/i }),
+    ).toBeEnabled();
+  });
+
+  it("returns to idle with a confirmation on a stopped event the user did not trigger", async () => {
+    render(<RecordPanel />);
+    await screen.findByRole("button", { name: /start recording/i });
+    await startRecording();
+    pushStatus({ state: "recording", path: SAVED });
+
+    // Backend-side teardown (e.g. the preview stream stopped).
+    pushStatus({ state: "stopped", path: SAVED });
+
+    expect(screen.getByText("READY")).toBeInTheDocument();
+    const saved = screen.getByText(/saved as/i);
+    expect(saved).toHaveTextContent(SAVED);
+    expect(
+      screen.getByRole("button", { name: /start recording/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("syncs to the recording state from recording_state on mount", async () => {
+    invokeMock.mockImplementation((command: unknown) =>
+      command === "recording_state"
+        ? Promise.resolve({ state: "recording", path: SAVED })
+        : Promise.resolve(undefined),
+    );
+
+    render(<RecordPanel />);
+
+    expect(await screen.findByText("REC")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /stop/i })).toBeInTheDocument();
+  });
+
+  it("ignores status events from a superseded session after stopping", async () => {
+    render(<RecordPanel />);
+    await screen.findByRole("button", { name: /start recording/i });
+    await startRecording();
+    pushStatus({ state: "recording", path: SAVED });
+
+    // Hold the recording session's channel, then stop.
+    const stale = statusChannel();
+    fireEvent.click(screen.getByRole("button", { name: /stop/i }));
+    await screen.findByText(/saved as/i);
+
+    // A late event the backend queued before it observed the stop must not
+    // reopen the recording UI or surface a stale error.
+    act(() => {
+      stale.onmessage({ state: "error", message: "should be ignored" });
+    });
+
+    expect(screen.queryByText(/should be ignored/i)).toBeNull();
+    expect(screen.getByText("READY")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /start recording/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("re-syncs to idle when Stop rejects because the backend already finalized", async () => {
+    render(<RecordPanel />);
+    await screen.findByRole("button", { name: /start recording/i });
+    await startRecording();
+    pushStatus({ state: "recording", path: SAVED });
+    expect(screen.getByText("REC")).toBeInTheDocument();
+
+    // The backend tore down first, so its Stop rejects — but the authoritative
+    // snapshot is idle, so the panel must leave REC, not stay stuck.
+    invokeMock.mockImplementation((command: unknown) => {
+      if (command === "stop_recording")
+        return Promise.reject("no recording is in progress");
+      if (command === "recording_state")
+        return Promise.resolve({ state: "idle", path: null });
+      return Promise.resolve(undefined);
+    });
+    fireEvent.click(screen.getByRole("button", { name: /stop/i }));
+
+    expect(await screen.findByText("READY")).toBeInTheDocument();
+    expect(screen.queryByText("REC")).toBeNull();
+    expect(
+      screen.queryByText(/no recording is in progress/i),
+    ).toBeNull();
+    expect(
+      screen.getByRole("button", { name: /start recording/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("stays REC and surfaces the error when Stop rejects but the backend is still recording", async () => {
+    render(<RecordPanel />);
+    await screen.findByRole("button", { name: /start recording/i });
+    await startRecording();
+    pushStatus({ state: "recording", path: SAVED });
+
+    invokeMock.mockImplementation((command: unknown) => {
+      if (command === "stop_recording") return Promise.reject("transient failure");
+      if (command === "recording_state")
+        return Promise.resolve({ state: "recording", path: SAVED });
+      return Promise.resolve(undefined);
+    });
+    fireEvent.click(screen.getByRole("button", { name: /stop/i }));
+
+    expect(await screen.findByText(/transient failure/i)).toBeInTheDocument();
+    expect(screen.getByText("REC")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /stop/i })).toBeInTheDocument();
+  });
+
+  it("polls recording_state while recording and returns to idle if the backend stopped without a channel", async () => {
+    // A panel remounted mid-recording is REC (from the snapshot) but holds no
+    // status channel, so only the poll can notice the backend has finalized.
+    vi.useFakeTimers();
+    try {
+      let backendState: "recording" | "idle" = "recording";
+      invokeMock.mockImplementation((command: unknown) =>
+        command === "recording_state"
+          ? Promise.resolve({
+              state: backendState,
+              path: backendState === "recording" ? SAVED : null,
+            })
+          : Promise.resolve(undefined),
+      );
+
+      render(<RecordPanel />);
+      // Flush the mount snapshot (a microtask, not a timer) → REC.
+      await act(async () => {});
+      expect(screen.getByText("REC")).toBeInTheDocument();
+
+      // The backend finalizes; the next 2s poll must discover idle.
+      backendState = "idle";
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+
+      expect(screen.getByText("READY")).toBeInTheDocument();
+      expect(screen.queryByText("REC")).toBeNull();
+      // A poll that finds idle claims no saved path (it knows none).
+      expect(screen.queryByText(/saved as/i)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
