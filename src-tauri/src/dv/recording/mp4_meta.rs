@@ -189,20 +189,23 @@ fn time_target(file: &mut File, header: &BoxHeader) -> Result<TimeTarget, ()> {
 }
 
 /// Collects every `mvhd`/`tkhd`/`mdhd` [`TimeTarget`] under `moov`, or
-/// `Err(())` if any box along the way fails to parse. Read-only: no write
-/// happens until every target across the whole tree has been resolved, so a
-/// malformed box anywhere (even in a second `trak` after a perfectly good
-/// first one) discards the *entire* batch rather than leaving a half-patched
-/// file.
+/// `Err(())` if any box along the way fails to parse. A single pass over
+/// `moov`'s direct children: `mvhd` is a target itself, and each `trak`'s
+/// `tkhd` and `trak/mdia/mdhd` are found beneath it. Order within the
+/// returned `Vec` follows file order, not any fixed mvhd-first convention —
+/// [`write_time`] patches every target identically, so target order is
+/// immaterial. Read-only: no write happens until every target across the
+/// whole tree has been resolved, so a malformed box anywhere (even in a
+/// second `trak` after a perfectly good first one) discards the *entire*
+/// batch rather than leaving a half-patched file.
 fn collect_targets(file: &mut File, moov: &BoxHeader) -> Result<Vec<TimeTarget>, ()> {
     let mut targets = Vec::new();
-    if let Some(mvhd) = find_child(file, moov.payload_start, moov.end, b"mvhd")? {
-        targets.push(time_target(file, &mvhd)?);
-    }
     let mut pos = moov.payload_start;
     while pos < moov.end {
         let header = read_box_header(file, pos, moov.end).ok_or(())?;
-        if &header.kind == b"trak" {
+        if &header.kind == b"mvhd" {
+            targets.push(time_target(file, &header)?);
+        } else if &header.kind == b"trak" {
             if let Some(tkhd) = find_child(file, header.payload_start, header.end, b"tkhd")? {
                 targets.push(time_target(file, &tkhd)?);
             }
