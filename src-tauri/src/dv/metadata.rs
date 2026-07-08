@@ -175,14 +175,22 @@ fn decode_rec_time(pack: &[u8]) -> Option<(u8, u8, u8)> {
 /// Decodes a two-digit BCD value packed into the low `bits` bits of `byte`
 /// (tens digit in the field's upper nibble, units in the lower nibble — the
 /// DV pack convention). A field reading all-ones is the standard's "no
-/// information" sentinel and decodes to `None`.
+/// information" sentinel and decodes to `None`, as does any nibble above 9 —
+/// not a BCD digit, so the pack copy is corrupt and must not shadow the
+/// valid ECC repeats elsewhere in the frame (see [`scan_pack`]'s
+/// first-valid-wins latch).
 fn decode_bcd_field(byte: u8, bits: u32) -> Option<u8> {
     let mask = ((1u16 << bits) - 1) as u8;
     let field = byte & mask;
     if field == mask {
         return None;
     }
-    Some((field >> 4) * 10 + (field & 0x0F))
+    let tens = field >> 4;
+    let units = field & 0x0F;
+    if tens > 9 || units > 9 {
+        return None;
+    }
+    Some(tens * 10 + units)
 }
 
 /// Encodes a two-digit decimal value (0-99) as a BCD byte: tens in the upper
@@ -258,6 +266,17 @@ mod tests {
             None,
             "all-ones within a masked field is no info even with untouched high bits",
         );
+    }
+
+    #[test]
+    fn bcd_field_rejects_non_bcd_nibbles_as_corrupt() {
+        // 0x2F: units nibble 15 — a single flipped bit away from 0x2x, and
+        // decoding it as 2*10+15=35 would pass a seconds range check.
+        assert_eq!(decode_bcd_field(0x2F, 7), None);
+        // 0x1A: units nibble 10 — would fabricate day 20 from a corrupt 0x14.
+        assert_eq!(decode_bcd_field(0x1A, 6), None);
+        // 0xA1: tens nibble 10 in a full-width field.
+        assert_eq!(decode_bcd_field(0xA1, 8), None);
     }
 
     #[test]
