@@ -9,6 +9,7 @@ pub mod mock_source;
 pub mod pacing;
 pub mod preview;
 pub mod provider;
+pub mod recording;
 pub mod sources;
 pub mod synth;
 

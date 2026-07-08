@@ -6,6 +6,7 @@
 //! [`PreviewStatus`] transitions (geometry, signal loss, teardown) so the UI
 //! renders signal loss as a state instead of freezing on a stale frame.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,6 +17,10 @@ use serde::Serialize;
 use super::audio::{AudioFrame, DvAudioDecoder};
 use super::decoder::RgbImage;
 use super::pacing::FramePacer;
+use super::recording::{
+    Recorder, RecordingLifecycle, RecordingOutcome, RecordingSink, RecordingSnapshot,
+    RecordingStatusEmit,
+};
 use super::{DvDecoder, DvSignal, DvSource, TransportCommand, TransportState, VideoStandard};
 
 /// Encodes a decoded frame as JPEG bytes for the preview stream.
@@ -39,6 +44,10 @@ struct Pipeline {
     source: Option<Box<dyn DvSource + Send>>,
     decoder: Box<dyn DvDecoder + Send>,
     audio_decoder: Box<dyn DvAudioDecoder + Send>,
+    /// The attached recording session, when recording (issue #8). It tees off
+    /// the decode below — one decode, two consumers (ADR-0004) — so recording
+    /// never opens a second reader over the single source.
+    recorder: Option<Recorder>,
 }
 
 /// Admits the one streaming loop a [`PreviewController::begin`] call started.
@@ -122,6 +131,7 @@ impl PreviewController {
                 source: None,
                 decoder,
                 audio_decoder,
+                recorder: None,
             })),
         }
     }
@@ -217,12 +227,98 @@ impl PreviewController {
                 let standard = VideoStandard::of_image(&image)
                     .or_else(|| VideoStandard::of_frame(&frame))
                     .unwrap_or(VideoStandard::Pal);
+                let jpeg = encode_jpeg(&image);
+                // Tee the same decoded frame into the recording sink (ADR-0004):
+                // one decode feeds both preview and recording. A write failure
+                // detaches the recorder (it has already reported the error and
+                // closed the file best-effort); the preview stream is unaffected.
+                if let Some(recorder) = pipeline.recorder.as_mut() {
+                    if recorder.write(&image, &audio, standard).is_break() {
+                        pipeline.recorder = None;
+                    }
+                }
                 PreviewEvent::Frame {
-                    jpeg: encode_jpeg(&image),
+                    jpeg,
                     standard,
                     audio,
                 }
             }
+        }
+    }
+
+    /// Attaches a recording sink to the running pipeline (issue #8): the decode
+    /// loop tees each frame into it. Recording rides on the capture stream, so
+    /// it requires an active source and a running preview — otherwise there are
+    /// no frames to record, and we refuse with a message the UI can show rather
+    /// than opening a file that never fills. Refuses a second concurrent
+    /// recording. On success the sink is armed and `recording` status emitted.
+    pub fn attach_recording(
+        &self,
+        sink: Box<dyn RecordingSink>,
+        path: PathBuf,
+        emit: RecordingStatusEmit,
+    ) -> Result<(), String> {
+        if !self.is_running() {
+            return Err("Start the preview before recording".into());
+        }
+        let mut pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
+        if pipeline.source.is_none() {
+            return Err("no DV source selected — scan for sources and select one".into());
+        }
+        if pipeline.recorder.is_some() {
+            return Err("a recording is already in progress".into());
+        }
+        let mut recorder = Recorder::new(sink, path, emit);
+        recorder.announce();
+        pipeline.recorder = Some(recorder);
+        Ok(())
+    }
+
+    /// Stops an in-progress recording: detaches the sink and finalizes it into a
+    /// complete file, returning where it landed. Errors when nothing is
+    /// recording. The sink is finalized *outside* the pipeline lock so a slow
+    /// mux finalize does not stall the preview.
+    pub fn stop_recording(&self) -> Result<RecordingOutcome, String> {
+        let recorder = self
+            .pipeline
+            .lock()
+            .expect("preview pipeline poisoned")
+            .recorder
+            .take();
+        match recorder {
+            Some(recorder) => recorder.finish().map(|path| RecordingOutcome { path }),
+            None => Err("no recording is in progress".into()),
+        }
+    }
+
+    /// Finalizes any in-progress recording as the stream tears down (stop,
+    /// source loss, closed channel), so a recording is never silently lost when
+    /// the preview it rides on ends. A no-op when nothing is recording.
+    pub fn finalize_recording(&self) {
+        let recorder = self
+            .pipeline
+            .lock()
+            .expect("preview pipeline poisoned")
+            .recorder
+            .take();
+        if let Some(recorder) = recorder {
+            let _ = recorder.finish();
+        }
+    }
+
+    /// The current recording lifecycle, so the UI can render the right state on
+    /// load.
+    pub fn recording_snapshot(&self) -> RecordingSnapshot {
+        let pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
+        match &pipeline.recorder {
+            Some(recorder) => RecordingSnapshot {
+                state: RecordingLifecycle::Recording,
+                path: Some(recorder.path()),
+            },
+            None => RecordingSnapshot {
+                state: RecordingLifecycle::Idle,
+                path: None,
+            },
         }
     }
 }
@@ -281,6 +377,7 @@ pub fn run_preview_stream(
             && now().saturating_duration_since(last_emit) >= NO_SIGNAL_LIVENESS_INTERVAL;
         if is_transition || liveness_due {
             if emit(StreamMessage::Status(status.clone())).is_err() {
+                controller.finalize_recording();
                 controller.release(ticket);
                 return;
             }
@@ -288,7 +385,11 @@ pub fn run_preview_stream(
             last_emit = now();
         }
         match event {
-            PreviewEvent::Stopped => return,
+            PreviewEvent::Stopped => {
+                // The stream is ending; close out any recording riding on it.
+                controller.finalize_recording();
+                return;
+            }
             PreviewEvent::NoSignal => {
                 // Keep polling for recovery at frame cadence — losing the
                 // signal must not turn the loop into a busy spin.
@@ -301,6 +402,7 @@ pub fn run_preview_stream(
             } => {
                 pacer.set_interval(standard.frame_interval());
                 if emit(StreamMessage::Frame(jpeg)).is_err() {
+                    controller.finalize_recording();
                     controller.release(ticket);
                     return;
                 }
@@ -308,6 +410,7 @@ pub fn run_preview_stream(
                 // paced by the same real-time loop the video is (ADR-0007) —
                 // A/V stay aligned without a shared clock.
                 if emit(StreamMessage::Audio(audio.to_le_bytes())).is_err() {
+                    controller.finalize_recording();
                     controller.release(ticket);
                     return;
                 }
