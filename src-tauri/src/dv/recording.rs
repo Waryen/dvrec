@@ -43,16 +43,19 @@
 
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
 
 use super::audio::{AudioFrame, AUDIO_SAMPLE_RATE};
 use super::decoder::RgbImage;
+use super::metadata::RecordedDatetime;
 use super::VideoStandard;
 
 #[cfg(windows)]
 mod media_foundation;
+mod mp4_meta;
 
 /// Platform-neutral recording port: consumes decoded frames and produces a
 /// playable file. Kept minimal and object-safe so the pipeline can hold a
@@ -198,10 +201,22 @@ pub(crate) struct Recorder {
     /// the sink or either counter (see the struct doc for why this is enough).
     paused: bool,
     emit: RecordingStatusEmit,
+    /// The cassette's recorded date/time (issue #11), on the *same* shared
+    /// handle [`crate::dv::preview::PreviewController`] keeps updating from
+    /// every decoded frame — not a value snapshotted at attach time. Reading
+    /// it live at [`Recorder::finish`] means a datetime first detected
+    /// mid-recording (the tape's REC DATE/REC TIME packs are not guaranteed
+    /// to repeat on the very first frame) still lands in the output file.
+    recorded_datetime: Arc<Mutex<Option<RecordedDatetime>>>,
 }
 
 impl Recorder {
-    pub(crate) fn new(sink: Box<dyn RecordingSink>, path: PathBuf, emit: RecordingStatusEmit) -> Self {
+    pub(crate) fn new(
+        sink: Box<dyn RecordingSink>,
+        path: PathBuf,
+        emit: RecordingStatusEmit,
+        recorded_datetime: Arc<Mutex<Option<RecordedDatetime>>>,
+    ) -> Self {
         Recorder {
             sink,
             path,
@@ -210,6 +225,7 @@ impl Recorder {
             audio_samples_written: 0,
             paused: false,
             emit,
+            recorded_datetime,
         }
     }
 
@@ -377,6 +393,20 @@ impl Recorder {
         }
         match self.sink.finish() {
             Ok(()) => {
+                // Embed the cassette's recorded date/time (issue #11) into the
+                // now-finalized file, *after* the sink's own finalize — the
+                // sink's mvhd/tkhd/mdhd timestamps are only valid (and only
+                // exist) once it has written them. This runs uniformly on
+                // every platform and every sink: `patch_recorded_datetime` is
+                // a no-op that leaves the file untouched when there is no
+                // datetime to embed or the file has no moov box (e.g. the
+                // hardware-free FakeSink's minimal test stub), so it can never
+                // turn this successful finalize into a failure.
+                let recorded_datetime = *self
+                    .recorded_datetime
+                    .lock()
+                    .expect("recorded datetime lock poisoned");
+                mp4_meta::patch_recorded_datetime(&self.path, recorded_datetime);
                 (self.emit)(RecordingStatusEvent::Stopped {
                     path: display_path.clone(),
                 });
@@ -524,6 +554,14 @@ mod tests {
     struct FakeSink {
         log: Arc<Mutex<SinkLog>>,
         fail_on_write: bool,
+        /// When set, `begin` writes a minimal but structurally real
+        /// `ftyp`+`moov{mvhd, trak{tkhd, mdia{mdhd}}}` stub instead of the
+        /// bare `ftyp`-only header — so a test can drive the real recorder
+        /// end to end and observe [`super::mp4_meta::patch_recorded_datetime`]
+        /// actually rewrite `mvhd`'s creation_time (issue #11). The plain
+        /// `ftyp`-only stub (the default) has no `moov` at all, which is
+        /// exactly the shape the patcher is required to skip gracefully.
+        with_moov: bool,
     }
 
     impl FakeSink {
@@ -531,6 +569,7 @@ mod tests {
             Box::new(FakeSink {
                 log: Arc::clone(log),
                 fail_on_write: false,
+                with_moov: false,
             })
         }
 
@@ -538,8 +577,69 @@ mod tests {
             Box::new(FakeSink {
                 log: Arc::clone(log),
                 fail_on_write: true,
+                with_moov: false,
             })
         }
+
+        /// A sink whose finished file carries a real (if minimal) `moov` box
+        /// tree, so the issue #11 patch step has something to rewrite.
+        fn with_moov(log: &Arc<Mutex<SinkLog>>) -> Box<FakeSink> {
+            Box::new(FakeSink {
+                log: Arc::clone(log),
+                fail_on_write: false,
+                with_moov: true,
+            })
+        }
+    }
+
+    /// Builds one ISO-BMFF box: big-endian size, 4-byte type, payload.
+    fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let size = (8 + payload.len()) as u32;
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// A version-0 `mvhd`/`tkhd`/`mdhd` payload: version+flags, a
+    /// placeholder creation/modification time of 0 (simulating whatever
+    /// "now" a real sink would have stamped), then filler so the box is a
+    /// plausible size.
+    fn placeholder_time_payload(filler: usize) -> Vec<u8> {
+        let mut out = vec![0u8; 12]; // version+flags(4) + creation(4) + modification(4), all zero
+        out.extend(std::iter::repeat(0u8).take(filler));
+        out
+    }
+
+    /// A minimal but structurally real `ftyp`+`moov{mvhd, trak{tkhd,
+    /// mdia{mdhd}}}` file, every time field a version-0 placeholder — the
+    /// shape [`mp4_meta::patch_recorded_datetime`] is documented to rewrite.
+    fn minimal_mp4_with_moov() -> Vec<u8> {
+        let ftyp = mp4_box(b"ftyp", b"mp42\0\0\0\0mp42isom");
+        let mvhd = mp4_box(b"mvhd", &placeholder_time_payload(80));
+        let tkhd = mp4_box(b"tkhd", &placeholder_time_payload(60));
+        let mdhd = mp4_box(b"mdhd", &placeholder_time_payload(4));
+        let mdia = mp4_box(b"mdia", &mdhd);
+        let trak = mp4_box(b"trak", &[tkhd, mdia].concat());
+        let moov = mp4_box(b"moov", &[mvhd, trak].concat());
+        [ftyp, moov].concat()
+    }
+
+    /// Reads back `mvhd`'s (version-0) creation_time from a file built by
+    /// [`minimal_mp4_with_moov`] — an independent re-parse, not a reuse of
+    /// the module's own box walker, so a passing assertion means the bytes on
+    /// disk are actually right.
+    fn read_mvhd_creation_time(bytes: &[u8]) -> u32 {
+        let ftyp_size = u32::from_be_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        let moov_payload = ftyp_size + 8;
+        let mvhd_payload = moov_payload + 8;
+        let creation_time_offset = mvhd_payload + 4;
+        u32::from_be_bytes(
+            bytes[creation_time_offset..creation_time_offset + 4]
+                .try_into()
+                .unwrap(),
+        )
     }
 
     impl RecordingSink for FakeSink {
@@ -551,7 +651,12 @@ mod tests {
         ) -> Result<(), String> {
             // A minimal MP4-shaped header so the written file is a real,
             // non-empty artifact at the chosen path.
-            std::fs::write(path, b"\0\0\0\x18ftypmp42").map_err(|e| e.to_string())?;
+            let bytes = if self.with_moov {
+                minimal_mp4_with_moov()
+            } else {
+                b"\0\0\0\x18ftypmp42".to_vec()
+            };
+            std::fs::write(path, &bytes).map_err(|e| e.to_string())?;
             let mut log = self.log.lock().unwrap();
             log.begins += 1;
             log.begun_path = Some(path.to_path_buf());
@@ -655,6 +760,47 @@ mod tests {
                     path: path.display().to_string()
                 },
             ],
+        );
+    }
+
+    #[test]
+    fn records_a_full_session_embeds_the_cassette_datetime_into_the_mp4() {
+        // Issue #11's headline acceptance criterion, end to end through the
+        // mock: a frame carrying the fixture's REC DATE/REC TIME packs is
+        // decoded, teed into the recorder, and — once the sink finalizes —
+        // the recorded datetime is patched into the finished file's `mvhd`.
+        // `FakeSink::with_moov` stands in for the real Media Foundation
+        // sink's finished file; the patch step that runs against it in
+        // `Recorder::finish` is the exact same code path production uses.
+        let clip = synth::encode_frame_with_datetime(
+            VideoStandard::Pal,
+            [10, 20, 30],
+            synth::SynthTone::SILENT,
+            Some(synth::FIXTURE_RECORDED_DATETIME),
+        )
+        .as_bytes()
+        .to_vec();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller = controller_over(clip);
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (_events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::with_moov(&log), path.clone(), emit)
+            .expect("recording attaches");
+
+        run_frames(&controller, &ticket, 1);
+
+        let bytes = std::fs::read(&path).expect("finished file exists");
+        // 2003-07-14 21:30:00 UTC in MP4/QuickTime epoch seconds — see
+        // `mp4_meta::tests::SAMPLE_MP4_EPOCH_SECONDS` for the hand-derived
+        // computation this matches (`FIXTURE_RECORDED_DATETIME` is the same
+        // datetime).
+        assert_eq!(
+            read_mvhd_creation_time(&bytes),
+            3_141_063_000,
+            "the finished file's mvhd creation_time is the cassette's recorded date/time",
         );
     }
 
@@ -802,7 +948,12 @@ mod tests {
         let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
         let log = Arc::new(Mutex::new(SinkLog::default()));
         let (_events, emit) = collector();
-        let mut recorder = Recorder::new(FakeSink::new(&log), path, emit);
+        let mut recorder = Recorder::new(
+            FakeSink::new(&log),
+            path,
+            emit,
+            Arc::new(Mutex::new(None)),
+        );
 
         assert!(!recorder.is_paused(), "a fresh recorder starts unpaused");
         recorder.set_paused(true);
@@ -1086,7 +1237,12 @@ mod tests {
         let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
         let log = Arc::new(Mutex::new(SinkLog::default()));
         let (_events, emit) = collector();
-        let recorder = Recorder::new(FakeSink::new(&log), path, emit);
+        let recorder = Recorder::new(
+            FakeSink::new(&log),
+            path,
+            emit,
+            Arc::new(Mutex::new(None)),
+        );
 
         assert_eq!(recorder.recorded_duration(), Duration::ZERO);
     }

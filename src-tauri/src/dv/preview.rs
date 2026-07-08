@@ -345,7 +345,13 @@ impl PreviewController {
         if recording.is_some() {
             return Err("a recording is already in progress".into());
         }
-        let mut recorder = Recorder::new(sink, path, emit);
+        // Hand the recorder a live clone of the shared handle (issue #11), not
+        // a snapshot of its current value: `next_event` keeps writing into
+        // this same `Arc<Mutex<_>>` for the rest of the session, so a
+        // datetime first detected *after* this attach (the tape's packs are
+        // not guaranteed to land on the very first frame) still reaches
+        // `Recorder::finish`.
+        let mut recorder = Recorder::new(sink, path, emit, Arc::clone(&self.recorded_datetime));
         recorder.announce();
         *recording = Some(recorder);
         Ok(())
