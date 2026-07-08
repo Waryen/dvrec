@@ -2,26 +2,31 @@ import { useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 
-/// Record to MP4 (issue #8): pick a destination folder and a file name, then
-/// start/stop encoding the captured stream to `<folder>/<name>.mp4`. Start opens
-/// a status `Channel`; the recording only actually flips to REC when the backend
-/// reports `recording`, and a `stopped`/`error` event (own Stop or backend-side
-/// teardown, e.g. the preview stream ending) returns the panel to idle. On mount
-/// it reads `recording_state` so it opens in sync with an already-running record.
+/// Record to MP4 (issue #8) with pause/resume (issue #9): pick a destination
+/// folder and a file name, then start/stop/pause/resume encoding the captured
+/// stream to `<folder>/<name>.mp4`. Start opens a status `Channel`; the panel
+/// only actually flips to REC/PAUSED when the backend reports so, and a
+/// `stopped`/`error` event (own Stop or backend-side teardown, e.g. the
+/// preview stream ending) returns the panel to idle. On mount it reads
+/// `recording_state` so it opens in sync with an already-running record.
 ///
 /// The backend snapshot (`recording_state`) is the authority on liveness, not
-/// the panel's local flag: on a failed Stop we re-sync from it (the backend may
-/// have already finalized, so its Stop rejects), and while REC we poll it, so a
-/// dead or absent status channel — e.g. a panel remounted mid-recording, which
-/// has no channel — can never leave the pill stuck on REC.
+/// the panel's local flag: on a failed Stop/Pause/Resume we re-sync from it
+/// (the backend may have already finalized, so its call rejects), and while
+/// active (recording or paused) we poll it, so a dead or absent status
+/// channel — e.g. a panel remounted mid-recording, which has no channel —
+/// can never leave the pill stuck on REC or PAUSED.
+
+type RecordingStatus = "idle" | "recording" | "paused";
 
 type RecordingStatusEvent =
   | { state: "recording"; path: string }
+  | { state: "paused"; path: string }
   | { state: "stopped"; path: string }
   | { state: "error"; message: string };
 
 interface RecordingSnapshot {
-  state: "idle" | "recording";
+  state: RecordingStatus;
   path: string | null;
 }
 
@@ -29,7 +34,7 @@ function RecordPanel() {
   const [destinationFolder, setDestinationFolder] = useState("");
   const [fileName, setFileName] = useState("");
   const [format, setFormat] = useState("mp4");
-  const [recording, setRecording] = useState(false);
+  const [status, setStatus] = useState<RecordingStatus>("idle");
   const [savedPath, setSavedPath] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   // Identifies the current recording session. The backend binds each
@@ -38,42 +43,48 @@ function RecordPanel() {
   // messages once it is superseded, so a stale channel can't reopen the UI.
   const sessionRef = useRef(0);
 
+  const isActive = status !== "idle";
+
   useEffect(() => {
     invoke<RecordingSnapshot>("recording_state")
-      .then((snapshot) => setRecording(snapshot.state === "recording"))
+      .then((snapshot) => setStatus(snapshot.state))
       .catch((e) => setError(String(e)));
   }, []);
 
-  // While recording, poll the authoritative snapshot on a modest interval, so a
-  // dead/absent status channel (e.g. a panel remounted mid-recording) can't
-  // leave the pill stuck on REC: discovering the backend idle returns to READY.
-  // No saved-path is claimed here — a poll that finds idle knows no path.
+  // While active (recording or paused), poll the authoritative snapshot on a
+  // modest interval, so a dead/absent status channel (e.g. a panel remounted
+  // mid-recording) can't leave the pill stuck: discovering the backend idle
+  // returns to READY, and a poll otherwise stays in sync with recording vs.
+  // paused. No saved-path is claimed here — a poll that finds idle knows no
+  // path.
   useEffect(() => {
-    if (!recording) return;
+    if (!isActive) return;
     const id = setInterval(() => {
       invoke<RecordingSnapshot>("recording_state")
-        .then((snapshot) => {
-          if (snapshot.state !== "recording") setRecording(false);
-        })
+        .then((snapshot) => setStatus(snapshot.state))
         .catch(() => {});
     }, 2000);
     return () => clearInterval(id);
-  }, [recording]);
+  }, [isActive]);
 
   function handleStatus(event: RecordingStatusEvent) {
     switch (event.state) {
       case "recording":
-        // The recording actually began.
-        setRecording(true);
+        // The recording actually began, or a pause was resumed.
+        setStatus("recording");
+        setError(null);
+        break;
+      case "paused":
+        setStatus("paused");
         setError(null);
         break;
       case "stopped":
         // Finalized without the user pressing Stop (backend-side teardown).
-        setRecording(false);
+        setStatus("idle");
         setSavedPath(event.path);
         break;
       case "error":
-        setRecording(false);
+        setStatus("idle");
         setError(event.message);
         break;
     }
@@ -114,24 +125,60 @@ function RecordPanel() {
     sessionRef.current += 1;
     try {
       const { path } = await invoke<{ path: string }>("stop_recording");
-      setRecording(false);
+      setStatus("idle");
       setSavedPath(path);
       setError(null);
     } catch (e) {
       // Stop can reject because the backend already finalized (teardown raced
       // ahead of our click) — the local flag is not authoritative. Re-sync from
-      // the snapshot: if it is idle, transition out of REC instead of staying
-      // stuck; only surface the error if the backend still thinks it is
-      // recording.
+      // the snapshot: if it is idle, transition out of REC/PAUSED instead of
+      // staying stuck; only surface the error if the backend still thinks it
+      // is active.
       try {
         const snapshot = await invoke<RecordingSnapshot>("recording_state");
-        if (snapshot.state === "recording") {
-          setError(String(e));
+        if (snapshot.state === "idle") {
+          setStatus("idle");
         } else {
-          setRecording(false);
+          setStatus(snapshot.state);
+          setError(String(e));
         }
       } catch {
         setError(String(e));
+      }
+    }
+  }
+
+  async function pauseRecording() {
+    try {
+      await invoke("pause_recording");
+      setError(null);
+      // The status channel's `paused` event is the authority for the pill.
+    } catch (e) {
+      setError(String(e));
+      // Re-sync from the snapshot, mirroring stopRecording's robustness: the
+      // backend may already have moved on (or rejected transiently) by the
+      // time this settles.
+      try {
+        const snapshot = await invoke<RecordingSnapshot>("recording_state");
+        setStatus(snapshot.state);
+      } catch {
+        // Leave status as-is; the error is already surfaced.
+      }
+    }
+  }
+
+  async function resumeRecording() {
+    try {
+      await invoke("resume_recording");
+      setError(null);
+      // The status channel's `recording` event is the authority for the pill.
+    } catch (e) {
+      setError(String(e));
+      try {
+        const snapshot = await invoke<RecordingSnapshot>("recording_state");
+        setStatus(snapshot.state);
+      } catch {
+        // Leave status as-is; the error is already surfaced.
       }
     }
   }
@@ -160,7 +207,7 @@ function RecordPanel() {
               type="button"
               className="output-browse"
               onClick={browse}
-              disabled={recording}
+              disabled={isActive}
             >
               Browse
             </button>
@@ -175,7 +222,7 @@ function RecordPanel() {
               value={fileName}
               onChange={(e) => setFileName(e.target.value)}
               placeholder="recording"
-              disabled={recording}
+              disabled={isActive}
               aria-label="File name"
             />
             <span className="output-suffix">.mp4</span>
@@ -187,7 +234,7 @@ function RecordPanel() {
             className="output-format"
             value={format}
             onChange={(e) => setFormat(e.target.value)}
-            disabled={recording}
+            disabled={isActive}
             aria-label="Format"
           >
             <option value="mp4">MP4 · H.264</option>
@@ -206,24 +253,22 @@ function RecordPanel() {
       <div className="recording-pane">
         <header className="recording-header">
           <span className="recording-title">RECORDING</span>
-          {recording ? (
+          {status === "recording" && (
             <span className="recording-pill recording-pill-live">
               <span className="recording-dot" aria-hidden="true" />
               REC
             </span>
-          ) : (
+          )}
+          {status === "paused" && (
+            <span className="recording-pill recording-pill-paused">
+              PAUSED
+            </span>
+          )}
+          {status === "idle" && (
             <span className="recording-pill">READY</span>
           )}
         </header>
-        {recording ? (
-          <button
-            type="button"
-            className="recording-action recording-stop"
-            onClick={stopRecording}
-          >
-            ■ Stop
-          </button>
-        ) : (
+        {status === "idle" && (
           <button
             type="button"
             className="recording-action recording-start"
@@ -233,7 +278,43 @@ function RecordPanel() {
             ● Start recording
           </button>
         )}
-        {savedPath && !recording && (
+        {status === "recording" && (
+          <div className="recording-controls">
+            <button
+              type="button"
+              className="recording-action recording-pause"
+              onClick={pauseRecording}
+            >
+              ❚❚ Pause
+            </button>
+            <button
+              type="button"
+              className="recording-action recording-stop"
+              onClick={stopRecording}
+            >
+              ■ Stop
+            </button>
+          </div>
+        )}
+        {status === "paused" && (
+          <div className="recording-controls">
+            <button
+              type="button"
+              className="recording-action recording-resume"
+              onClick={resumeRecording}
+            >
+              Resume
+            </button>
+            <button
+              type="button"
+              className="recording-action recording-stop"
+              onClick={stopRecording}
+            >
+              ■ Stop
+            </button>
+          </div>
+        )}
+        {savedPath && status === "idle" && (
           <p className="recording-saved">Saved as {savedPath}</p>
         )}
         {error && <p className="recording-error">{error}</p>}

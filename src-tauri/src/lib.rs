@@ -158,6 +158,27 @@ fn recording_state(preview: tauri::State<'_, PreviewState>) -> RecordingSnapshot
     preview.controller.recording_snapshot()
 }
 
+/// Pauses the in-progress recording (issue #9): the pipeline keeps decoding
+/// and streaming to the preview as usual, but frames stop landing in the
+/// output file until `resume_recording` — paused wall-clock time is excluded
+/// from the file with no gap or overlap at the seam. Errors when nothing is
+/// recording, or the recording is already paused. A `paused` status is
+/// emitted on the recording's status channel.
+#[tauri::command]
+fn pause_recording(preview: tauri::State<'_, PreviewState>) -> Result<(), String> {
+    preview.controller.pause_recording()
+}
+
+/// Resumes a paused recording (issue #9): frames start landing in the file
+/// again, picking up exactly where the paused recording left off. Errors when
+/// nothing is recording, or the recording is not currently paused. A
+/// `recording` status is re-emitted on the recording's status channel — there
+/// is no distinct "resumed" event.
+#[tauri::command]
+fn resume_recording(preview: tauri::State<'_, PreviewState>) -> Result<(), String> {
+    preview.controller.resume_recording()
+}
+
 /// Drives the active source's tape transport — play, pause, stop, fast-forward,
 /// rewind (issue #7) — and returns the resulting transport state so the UI can
 /// reflect it. Errors when no source is selected. Works independently of
@@ -230,6 +251,8 @@ pub fn run() {
             start_recording,
             stop_recording,
             recording_state,
+            pause_recording,
+            resume_recording,
             transport_command,
             transport_state
         ])

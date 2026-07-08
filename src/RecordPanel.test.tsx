@@ -329,6 +329,98 @@ describe("Record panel", () => {
     expect(screen.getByRole("button", { name: /stop/i })).toBeInTheDocument();
   });
 
+  it("pauses recording and shows the PAUSED pill with Resume and Stop", async () => {
+    render(<RecordPanel />);
+    await screen.findByRole("button", { name: /start recording/i });
+    await startRecording();
+    pushStatus({ state: "recording", path: SAVED });
+    expect(screen.getByText("REC")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /pause/i }));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("pause_recording"),
+    );
+
+    pushStatus({ state: "paused", path: SAVED });
+
+    expect(screen.getByText("PAUSED")).toBeInTheDocument();
+    expect(screen.queryByText("REC")).toBeNull();
+    expect(screen.getByRole("button", { name: /resume/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /stop/i })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /start recording/i }),
+    ).toBeNull();
+    // Output fields stay locked while paused.
+    expect(screen.getByLabelText(/file name/i)).toBeDisabled();
+    expect(screen.getByRole("button", { name: /browse/i })).toBeDisabled();
+    expect(screen.getByLabelText(/format/i)).toBeDisabled();
+  });
+
+  it("resumes recording from PAUSED and returns to REC", async () => {
+    render(<RecordPanel />);
+    await screen.findByRole("button", { name: /start recording/i });
+    await startRecording();
+    pushStatus({ state: "recording", path: SAVED });
+    fireEvent.click(screen.getByRole("button", { name: /pause/i }));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("pause_recording"),
+    );
+    pushStatus({ state: "paused", path: SAVED });
+    expect(screen.getByText("PAUSED")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /resume/i }));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("resume_recording"),
+    );
+
+    pushStatus({ state: "recording", path: SAVED });
+
+    expect(screen.getByText("REC")).toBeInTheDocument();
+    expect(screen.queryByText("PAUSED")).toBeNull();
+    expect(screen.getByRole("button", { name: /pause/i })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /resume/i }),
+    ).toBeNull();
+  });
+
+  it("stops recording from PAUSED and shows the saved confirmation", async () => {
+    render(<RecordPanel />);
+    await screen.findByRole("button", { name: /start recording/i });
+    await startRecording();
+    pushStatus({ state: "recording", path: SAVED });
+    fireEvent.click(screen.getByRole("button", { name: /pause/i }));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("pause_recording"),
+    );
+    pushStatus({ state: "paused", path: SAVED });
+    expect(screen.getByText("PAUSED")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /stop/i }));
+
+    expect(invokeMock).toHaveBeenCalledWith("stop_recording");
+    const saved = await screen.findByText(/saved as/i);
+    expect(saved).toHaveTextContent(SAVED);
+    expect(screen.getByText("READY")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /start recording/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText(/file name/i)).toBeEnabled();
+  });
+
+  it("syncs to the paused state from recording_state on mount", async () => {
+    invokeMock.mockImplementation((command: unknown) =>
+      command === "recording_state"
+        ? Promise.resolve({ state: "paused", path: SAVED })
+        : Promise.resolve(undefined),
+    );
+
+    render(<RecordPanel />);
+
+    expect(await screen.findByText("PAUSED")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /resume/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /stop/i })).toBeInTheDocument();
+  });
+
   it("polls recording_state while recording and returns to idle if the backend stopped without a channel", async () => {
     // A panel remounted mid-recording is REC (from the snapshot) but holds no
     // status channel, so only the poll can notice the backend has finalized.
