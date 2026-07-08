@@ -49,10 +49,12 @@ use serde::Serialize;
 
 use super::audio::{AudioFrame, AUDIO_SAMPLE_RATE};
 use super::decoder::RgbImage;
+use super::metadata::RecordedDatetime;
 use super::VideoStandard;
 
 #[cfg(windows)]
 mod media_foundation;
+mod mp4_meta;
 
 /// Platform-neutral recording port: consumes decoded frames and produces a
 /// playable file. Kept minimal and object-safe so the pipeline can hold a
@@ -198,10 +200,24 @@ pub(crate) struct Recorder {
     /// the sink or either counter (see the struct doc for why this is enough).
     paused: bool,
     emit: RecordingStatusEmit,
+    /// The cassette's recorded date/time (issue #11) for the *start* of the
+    /// captured footage: seeded at attach with the value the preview session
+    /// had already detected, or latched by [`Recorder::write`] from the first
+    /// unpaused frame that carries valid packs. Once set it never changes —
+    /// a tape's packs advance with the footage, so following them (or reading
+    /// the session's live value at finish) would stamp the file with the time
+    /// of its *last* frame, off by the whole capture duration. Convention
+    /// (dvgrab, WinDV): the first captured frame's datetime.
+    recorded_datetime: Option<RecordedDatetime>,
 }
 
 impl Recorder {
-    pub(crate) fn new(sink: Box<dyn RecordingSink>, path: PathBuf, emit: RecordingStatusEmit) -> Self {
+    pub(crate) fn new(
+        sink: Box<dyn RecordingSink>,
+        path: PathBuf,
+        emit: RecordingStatusEmit,
+        recorded_datetime: Option<RecordedDatetime>,
+    ) -> Self {
         Recorder {
             sink,
             path,
@@ -210,6 +226,7 @@ impl Recorder {
             audio_samples_written: 0,
             paused: false,
             emit,
+            recorded_datetime,
         }
     }
 
@@ -288,9 +305,17 @@ impl Recorder {
         image: &RgbImage,
         audio: &AudioFrame,
         standard: VideoStandard,
+        datetime: Option<RecordedDatetime>,
     ) -> ControlFlow<()> {
         if self.paused {
             return ControlFlow::Continue(());
+        }
+        // Latch the footage's starting datetime from the first unpaused frame
+        // that carries one (see the field doc). The paused guard above keeps
+        // a pause-spanning tape stretch — footage that is *not* in the file —
+        // from supplying it.
+        if self.recorded_datetime.is_none() {
+            self.recorded_datetime = datetime;
         }
         match self.write_inner(image, audio, standard) {
             Ok(()) => ControlFlow::Continue(()),
@@ -377,6 +402,16 @@ impl Recorder {
         }
         match self.sink.finish() {
             Ok(()) => {
+                // Embed the cassette's recorded date/time (issue #11) into the
+                // now-finalized file, *after* the sink's own finalize — the
+                // sink's mvhd/tkhd/mdhd timestamps are only valid (and only
+                // exist) once it has written them. This runs uniformly on
+                // every platform and every sink: `patch_recorded_datetime` is
+                // a no-op that leaves the file untouched when there is no
+                // datetime to embed or the file has no moov box (e.g. the
+                // hardware-free FakeSink's minimal test stub), so it can never
+                // turn this successful finalize into a failure.
+                mp4_meta::patch_recorded_datetime(&self.path, self.recorded_datetime);
                 (self.emit)(RecordingStatusEvent::Stopped {
                     path: display_path.clone(),
                 });
@@ -395,11 +430,16 @@ impl Recorder {
     /// sink is finalized best-effort (a partial file is still closed) with no
     /// further status. Called by the tee *after* dropping the recording lock,
     /// so the blocking mux finalize does not stall the IPC commands. If nothing
-    /// was ever written, the claimed placeholder is removed too.
+    /// was ever written, the claimed placeholder is removed too. A salvaged
+    /// partial file still gets its cassette datetime (issue #11) — it holds
+    /// real footage, and must not sort under the capture wall-clock while its
+    /// cleanly-stopped siblings from the same tape sort under the tape date.
     pub(crate) fn abandon(mut self) {
         let _ = self.sink.finish();
         if self.pinned.is_none() {
             let _ = std::fs::remove_file(&self.path);
+        } else {
+            mp4_meta::patch_recorded_datetime(&self.path, self.recorded_datetime);
         }
     }
 }
@@ -502,6 +542,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
+    use super::mp4_meta::test_support::{minimal_mp4, SAMPLE_MP4_EPOCH_SECONDS};
+
     /// What a [`FakeSink`] recorded about a session, shared with the test.
     #[derive(Default)]
     struct SinkLog {
@@ -524,6 +566,14 @@ mod tests {
     struct FakeSink {
         log: Arc<Mutex<SinkLog>>,
         fail_on_write: bool,
+        /// When set, `begin` writes a minimal but structurally real
+        /// `ftyp`+`moov{mvhd, trak{tkhd, mdia{mdhd}}}` stub instead of the
+        /// bare `ftyp`-only header — so a test can drive the real recorder
+        /// end to end and observe [`super::mp4_meta::patch_recorded_datetime`]
+        /// actually rewrite `mvhd`'s creation_time (issue #11). The plain
+        /// `ftyp`-only stub (the default) has no `moov` at all, which is
+        /// exactly the shape the patcher is required to skip gracefully.
+        with_moov: bool,
     }
 
     impl FakeSink {
@@ -531,6 +581,7 @@ mod tests {
             Box::new(FakeSink {
                 log: Arc::clone(log),
                 fail_on_write: false,
+                with_moov: false,
             })
         }
 
@@ -538,8 +589,39 @@ mod tests {
             Box::new(FakeSink {
                 log: Arc::clone(log),
                 fail_on_write: true,
+                with_moov: false,
             })
         }
+
+        /// A sink whose finished file carries a real (if minimal) `moov` box
+        /// tree, so the issue #11 patch step has something to rewrite.
+        fn with_moov(log: &Arc<Mutex<SinkLog>>) -> Box<FakeSink> {
+            Box::new(FakeSink {
+                log: Arc::clone(log),
+                fail_on_write: false,
+                with_moov: true,
+            })
+        }
+    }
+
+    /// Reads back `mvhd`'s (version-0) creation_time from a file built by
+    /// the shared [`super::mp4_meta::test_support::minimal_mp4`] fixture —
+    /// an independent re-parse, not a reuse of `mp4_meta`'s own box walker
+    /// (`mp4_meta`'s tests have their own, more thorough independent reader
+    /// that also covers `tkhd`/`mdhd` and the 64-bit form). Reading just
+    /// `mvhd` is enough here: this suite's job is proving the end-to-end
+    /// `Recorder`/`FakeSink` path actually reaches the patch step and writes
+    /// real bytes to disk, not re-verifying the box walker itself.
+    fn read_mvhd_creation_time(bytes: &[u8]) -> u32 {
+        let ftyp_size = u32::from_be_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        let moov_payload = ftyp_size + 8;
+        let mvhd_payload = moov_payload + 8;
+        let creation_time_offset = mvhd_payload + 4;
+        u32::from_be_bytes(
+            bytes[creation_time_offset..creation_time_offset + 4]
+                .try_into()
+                .unwrap(),
+        )
     }
 
     impl RecordingSink for FakeSink {
@@ -551,7 +633,12 @@ mod tests {
         ) -> Result<(), String> {
             // A minimal MP4-shaped header so the written file is a real,
             // non-empty artifact at the chosen path.
-            std::fs::write(path, b"\0\0\0\x18ftypmp42").map_err(|e| e.to_string())?;
+            let bytes = if self.with_moov {
+                minimal_mp4(false, 0)
+            } else {
+                b"\0\0\0\x18ftypmp42".to_vec()
+            };
+            std::fs::write(path, &bytes).map_err(|e| e.to_string())?;
             let mut log = self.log.lock().unwrap();
             log.begins += 1;
             log.begun_path = Some(path.to_path_buf());
@@ -656,6 +743,146 @@ mod tests {
                 },
             ],
         );
+    }
+
+    #[test]
+    fn records_a_full_session_embeds_the_cassette_datetime_into_the_mp4() {
+        // Issue #11's headline acceptance criterion, end to end through the
+        // mock: a frame carrying the fixture's REC DATE/REC TIME packs is
+        // decoded, teed into the recorder, and — once the sink finalizes —
+        // the recorded datetime is patched into the finished file's `mvhd`.
+        // `FakeSink::with_moov` stands in for the real Media Foundation
+        // sink's finished file; the patch step that runs against it in
+        // `Recorder::finish` is the exact same code path production uses.
+        let clip = synth::encode_frame_with_datetime(
+            VideoStandard::Pal,
+            [10, 20, 30],
+            synth::SynthTone::SILENT,
+            synth::FIXTURE_RECORDED_DATETIME,
+        )
+        .as_bytes()
+        .to_vec();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller = controller_over(clip);
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (_events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::with_moov(&log), path.clone(), emit)
+            .expect("recording attaches");
+
+        run_frames(&controller, &ticket, 1);
+
+        let bytes = std::fs::read(&path).expect("finished file exists");
+        // 2003-07-14 21:30:00 UTC in MP4/QuickTime epoch seconds — see
+        // `test_support::SAMPLE_MP4_EPOCH_SECONDS` for the hand-derived
+        // computation this matches (`FIXTURE_RECORDED_DATETIME` is the same
+        // datetime).
+        assert_eq!(
+            read_mvhd_creation_time(&bytes),
+            SAMPLE_MP4_EPOCH_SECONDS as u32,
+            "the finished file's mvhd creation_time is the cassette's recorded date/time",
+        );
+    }
+
+    #[test]
+    fn the_embedded_datetime_is_the_first_written_frames_not_the_last() {
+        // A tape's REC DATE/REC TIME packs advance with the footage. The file
+        // must carry the datetime where the captured footage *starts* (the
+        // dvgrab/WinDV convention), not drift to the last frame's — an
+        // hour-long capture would otherwise be stamped an hour late.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (_events, emit) = collector();
+        let mut recorder = Recorder::new(FakeSink::with_moov(&log), path.clone(), emit, None);
+        let image = RgbImage::solid(720, 576, [1, 2, 3]);
+        let audio = AudioFrame::silent(VideoStandard::Pal.audio_samples_per_frame());
+        let first = RecordedDatetime {
+            year: 2003,
+            month: 7,
+            day: 14,
+            hour: 21,
+            minute: 30,
+            second: 0,
+        };
+        let later = RecordedDatetime { hour: 22, ..first };
+
+        assert!(recorder.write(&image, &audio, VideoStandard::Pal, Some(first)).is_continue());
+        assert!(recorder.write(&image, &audio, VideoStandard::Pal, Some(later)).is_continue());
+        recorder.finish().expect("finalizes");
+
+        let bytes = std::fs::read(&path).expect("finished file exists");
+        assert_eq!(
+            read_mvhd_creation_time(&bytes),
+            SAMPLE_MP4_EPOCH_SECONDS as u32, // `first`, 21:30 — not `later`, 22:30
+            "the file is stamped with the footage's starting datetime",
+        );
+    }
+
+    #[test]
+    fn a_datetime_seen_only_while_paused_is_not_embedded() {
+        // Pause skips the footage entirely — a datetime carried by frames the
+        // file does not contain must not label the file.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (_events, emit) = collector();
+        let mut recorder = Recorder::new(FakeSink::with_moov(&log), path.clone(), emit, None);
+        let image = RgbImage::solid(720, 576, [1, 2, 3]);
+        let audio = AudioFrame::silent(VideoStandard::Pal.audio_samples_per_frame());
+        let paused_only = RecordedDatetime {
+            year: 2005,
+            month: 1,
+            day: 1,
+            hour: 12,
+            minute: 0,
+            second: 0,
+        };
+
+        assert!(recorder.write(&image, &audio, VideoStandard::Pal, None).is_continue()); // opens the sink
+        recorder.set_paused(true);
+        assert!(recorder.write(&image, &audio, VideoStandard::Pal, Some(paused_only)).is_continue());
+        recorder.set_paused(false);
+        assert!(recorder.write(&image, &audio, VideoStandard::Pal, None).is_continue());
+        recorder.finish().expect("finalizes");
+
+        let bytes = std::fs::read(&path).expect("finished file exists");
+        assert_eq!(
+            read_mvhd_creation_time(&bytes),
+            0, // the with_moov stub's placeholder — no patch may have run
+            "footage skipped by pause must not supply the file's datetime",
+        );
+    }
+
+    #[test]
+    fn a_datetime_first_detected_mid_recording_is_still_embedded() {
+        // The tape's packs are not guaranteed on the very first frame (e.g.
+        // recording starts during a dropout): a datetime latched later in the
+        // session must still land in the finished file.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (_events, emit) = collector();
+        let mut recorder = Recorder::new(FakeSink::with_moov(&log), path.clone(), emit, None);
+        let image = RgbImage::solid(720, 576, [1, 2, 3]);
+        let audio = AudioFrame::silent(VideoStandard::Pal.audio_samples_per_frame());
+        let detected = RecordedDatetime {
+            year: 2003,
+            month: 7,
+            day: 14,
+            hour: 21,
+            minute: 30,
+            second: 0,
+        };
+
+        assert!(recorder.write(&image, &audio, VideoStandard::Pal, None).is_continue());
+        assert!(recorder.write(&image, &audio, VideoStandard::Pal, Some(detected)).is_continue());
+        recorder.finish().expect("finalizes");
+
+        let bytes = std::fs::read(&path).expect("finished file exists");
+        assert_eq!(read_mvhd_creation_time(&bytes), SAMPLE_MP4_EPOCH_SECONDS as u32);
     }
 
     #[test]
@@ -802,7 +1029,7 @@ mod tests {
         let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
         let log = Arc::new(Mutex::new(SinkLog::default()));
         let (_events, emit) = collector();
-        let mut recorder = Recorder::new(FakeSink::new(&log), path, emit);
+        let mut recorder = Recorder::new(FakeSink::new(&log), path, emit, None);
 
         assert!(!recorder.is_paused(), "a fresh recorder starts unpaused");
         recorder.set_paused(true);
@@ -810,7 +1037,7 @@ mod tests {
 
         let image = RgbImage::solid(720, 576, [1, 2, 3]);
         let audio = AudioFrame::silent(VideoStandard::Pal.audio_samples_per_frame());
-        let outcome = recorder.write(&image, &audio, VideoStandard::Pal);
+        let outcome = recorder.write(&image, &audio, VideoStandard::Pal, None);
 
         assert_eq!(outcome, ControlFlow::Continue(()), "a paused write is not an error");
         let log = log.lock().unwrap();
@@ -1086,7 +1313,7 @@ mod tests {
         let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
         let log = Arc::new(Mutex::new(SinkLog::default()));
         let (_events, emit) = collector();
-        let recorder = Recorder::new(FakeSink::new(&log), path, emit);
+        let recorder = Recorder::new(FakeSink::new(&log), path, emit, None);
 
         assert_eq!(recorder.recorded_duration(), Duration::ZERO);
     }

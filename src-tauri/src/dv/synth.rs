@@ -33,6 +33,7 @@
 
 use std::ops::Range;
 
+use super::metadata::{write_recorded_datetime, RecordedDatetime};
 use super::{DvFrame, DSF_BYTE_OFFSET, DSF_PAL_BIT, VideoStandard};
 
 pub const DIF_BLOCK_BYTES: usize = 80;
@@ -73,7 +74,7 @@ impl SynthTone {
     };
 }
 
-const SEQUENCE_BYTES: usize = DIF_BLOCKS_PER_SEQUENCE * DIF_BLOCK_BYTES;
+pub(crate) const SEQUENCE_BYTES: usize = DIF_BLOCKS_PER_SEQUENCE * DIF_BLOCK_BYTES;
 
 /// One all-zero frame of the standard's size with a DIF header block (ID +
 /// DSF flag) opening every sequence, ready for a payload in sequence 0.
@@ -103,12 +104,38 @@ pub fn encode_frame_with_audio(
     color: [u8; 3],
     tone: SynthTone,
 ) -> DvFrame {
+    DvFrame::new(encode_frame_bytes(standard, color, tone))
+}
+
+/// Encodes one synthetic DV frame with a solid color, an audio tone, and the
+/// tape's recorded date/time embedded as real REC DATE / REC TIME packs
+/// (issue #11), the same packs
+/// [`crate::dv::metadata::extract_recorded_datetime`] parses back out. This
+/// is the writer half of that real parser's round-trip: the packs are
+/// planted at genuine SUBCODE/VAUX offsets, not a synthetic stand-in. For a
+/// frame with no recorded datetime at all — the SUBCODE/VAUX area left
+/// zeroed, so extraction reports no datetime, as an untimestamped tape does
+/// — call [`encode_frame_with_audio`] directly instead.
+pub fn encode_frame_with_datetime(
+    standard: VideoStandard,
+    color: [u8; 3],
+    tone: SynthTone,
+    datetime: RecordedDatetime,
+) -> DvFrame {
+    let mut bytes = encode_frame_bytes(standard, color, tone);
+    write_recorded_datetime(&mut bytes, datetime);
+    DvFrame::new(bytes)
+}
+
+/// Shared byte-builder behind [`encode_frame_with_audio`] and
+/// [`encode_frame_with_datetime`]: the skeleton plus color/tone payload.
+fn encode_frame_bytes(standard: VideoStandard, color: [u8; 3], tone: SynthTone) -> Vec<u8> {
     let mut bytes = frame_skeleton(standard);
     bytes[PAYLOAD_MAGIC_RANGE].copy_from_slice(&SYNTH_MAGIC);
     bytes[PAYLOAD_COLOR_RANGE].copy_from_slice(&color);
     bytes[PAYLOAD_TONE_FREQ_RANGE].copy_from_slice(&tone.freq_hz.to_le_bytes());
     bytes[PAYLOAD_TONE_AMP_OFFSET] = tone.amplitude;
-    DvFrame::new(bytes)
+    bytes
 }
 
 /// Reads the audio tone a synthetic frame carries, or `None` when the frame
@@ -159,6 +186,17 @@ pub const FIXTURE_TONES_HZ: [u16; 6] = [300, 350, 400, 450, 500, 550];
 /// Amplitude of the fixture tones (linear, below full scale for headroom).
 pub const FIXTURE_TONE_AMPLITUDE: u8 = 180;
 
+/// The recorded date/time every bundled fixture frame carries (issue #11) —
+/// matches the Cassette panel example in the design doc.
+pub const FIXTURE_RECORDED_DATETIME: RecordedDatetime = RecordedDatetime {
+    year: 2003,
+    month: 7,
+    day: 14,
+    hour: 21,
+    minute: 30,
+    second: 0,
+};
+
 /// Concatenates encoded (silent-audio) frames into a `.dv` byte clip.
 pub fn clip(standard: VideoStandard, colors: &[[u8; 3]]) -> Vec<u8> {
     colors
@@ -168,19 +206,21 @@ pub fn clip(standard: VideoStandard, colors: &[[u8; 3]]) -> Vec<u8> {
 }
 
 /// Builds the bundled fixture clip: each [`FIXTURE_FRAMES`] color paired with
-/// its [`FIXTURE_TONES_HZ`] tone, so the fixture carries both video and audio.
+/// its [`FIXTURE_TONES_HZ`] tone and the fixed [`FIXTURE_RECORDED_DATETIME`],
+/// so the fixture carries video, audio, and cassette metadata alike.
 pub fn fixture_clip() -> Vec<u8> {
     FIXTURE_FRAMES
         .iter()
         .zip(FIXTURE_TONES_HZ)
         .flat_map(|(&color, freq_hz)| {
-            encode_frame_with_audio(
+            encode_frame_with_datetime(
                 VideoStandard::Pal,
                 color,
                 SynthTone {
                     freq_hz,
                     amplitude: FIXTURE_TONE_AMPLITUDE,
                 },
+                FIXTURE_RECORDED_DATETIME,
             )
             .as_bytes()
             .to_vec()
@@ -309,6 +349,59 @@ mod tests {
                 freq_hz % 25,
                 0,
                 "fixture tone {n} must be a whole multiple of the 25 Hz frame rate",
+            );
+        }
+    }
+
+    #[test]
+    fn a_frame_encoded_with_a_datetime_round_trips_through_the_real_parser() {
+        let frame = encode_frame_with_datetime(
+            VideoStandard::Pal,
+            [1, 2, 3],
+            SynthTone::SILENT,
+            FIXTURE_RECORDED_DATETIME,
+        );
+
+        assert_eq!(
+            crate::dv::metadata::extract_recorded_datetime(&frame),
+            Some(FIXTURE_RECORDED_DATETIME),
+        );
+    }
+
+    #[test]
+    fn a_frame_encoded_without_a_datetime_carries_no_recorded_datetime() {
+        let frame = encode_frame_with_audio(VideoStandard::Pal, [1, 2, 3], SynthTone::SILENT);
+
+        assert_eq!(crate::dv::metadata::extract_recorded_datetime(&frame), None);
+    }
+
+    #[test]
+    fn a_datetime_frame_still_carries_its_own_color_and_tone() {
+        let tone = SynthTone {
+            freq_hz: 440,
+            amplitude: 200,
+        };
+        let frame = encode_frame_with_datetime(
+            VideoStandard::Pal,
+            [9, 8, 7],
+            tone,
+            FIXTURE_RECORDED_DATETIME,
+        );
+
+        assert_eq!(&frame.as_bytes()[PAYLOAD_COLOR_RANGE], &[9, 8, 7]);
+        assert_eq!(read_tone(frame.as_bytes()), Some(tone));
+    }
+
+    #[test]
+    fn fixture_frames_each_carry_the_fixed_recorded_datetime() {
+        let clip = fixture_clip();
+
+        for n in 0..FIXTURE_FRAMES.len() {
+            let frame = DvFrame::new(clip[n * PAL_FRAME_BYTES..(n + 1) * PAL_FRAME_BYTES].to_vec());
+            assert_eq!(
+                crate::dv::metadata::extract_recorded_datetime(&frame),
+                Some(FIXTURE_RECORDED_DATETIME),
+                "fixture frame {n} must carry the design doc's recorded datetime",
             );
         }
     }

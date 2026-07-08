@@ -11,6 +11,7 @@ use dv::recording::{
     resolve_output_path, ProductionSinkFactory, RecordingOutcome, RecordingSinkFactory,
     RecordingSnapshot, RecordingStatusEvent,
 };
+use dv::metadata::RecordedDatetime;
 use dv::sources::{SourceRegistry, SourcesSnapshot};
 use dv::{TransportCommand, TransportState};
 
@@ -201,6 +202,15 @@ fn transport_state(state: tauri::State<'_, PreviewState>) -> Option<TransportSta
     state.controller.transport_state()
 }
 
+/// Reports the cassette's recorded date/time (issue #11), read from the most
+/// recent preview frame that carried valid REC DATE/REC TIME packs. `None`
+/// when no cassette metadata has been seen yet — most tapes carry none, and
+/// the UI must render that as an absence, not an error.
+#[tauri::command]
+fn cassette_metadata(state: tauri::State<'_, PreviewState>) -> Option<RecordedDatetime> {
+    state.controller.recorded_datetime()
+}
+
 /// Identity of the running application, surfaced to the frontend over IPC.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct AppInfo {
@@ -254,7 +264,8 @@ pub fn run() {
             pause_recording,
             resume_recording,
             transport_command,
-            transport_state
+            transport_state,
+            cassette_metadata
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -16,6 +16,7 @@ use serde::Serialize;
 
 use super::audio::{AudioFrame, DvAudioDecoder};
 use super::decoder::RgbImage;
+use super::metadata::{extract_recorded_datetime, RecordedDatetime};
 use super::pacing::FramePacer;
 use super::recording::{
     Recorder, RecordingLifecycle, RecordingOutcome, RecordingSink, RecordingSnapshot,
@@ -118,6 +119,15 @@ pub struct PreviewController {
     /// `select_dv_source`) that contend on the pipeline lock. The two locks are
     /// never held at once, so there is no ordering hazard.
     recording: Arc<Mutex<Option<Recorder>>>,
+    /// The cassette's recorded date/time (issue #11), read from the most
+    /// recent frame that carried valid REC DATE/REC TIME packs. On its own
+    /// lock so the `cassette_metadata` IPC command never contends on the
+    /// pipeline lock's decode work. Every write *and* reset happens while the
+    /// pipeline lock is held (this lock is a leaf, taken momentarily inside
+    /// it) — that ordering is what makes a source swap's reset final: a
+    /// streamer that already decoded a frame from the old source stashes and
+    /// releases before `set_source` clears, never after.
+    recorded_datetime: Arc<Mutex<Option<RecordedDatetime>>>,
 }
 
 impl PreviewController {
@@ -138,17 +148,32 @@ impl PreviewController {
                 audio_decoder,
             })),
             recording: Arc::new(Mutex::new(None)),
+            recorded_datetime: Arc::new(Mutex::new(None)),
         }
     }
 
     /// Starts the preview and admits one streaming loop, or `None` when a
     /// stream is already running (the compare-exchange makes two racing
-    /// `start_preview` calls admit exactly one streamer).
+    /// `start_preview` calls admit exactly one streamer). A fresh session
+    /// starts with no recorded datetime (issue #11) — the previous session's
+    /// timestamp must not leak into a new one, e.g. after switching tapes.
     pub fn begin(&self) -> Option<PreviewTicket> {
         self.running
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .ok()?;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        // The reset happens under the pipeline lock, *after* the generation
+        // bump: a stale streamer still inside `next_event` either stashes
+        // before this clear (wiped here) or re-checks ownership under the
+        // lock and skips (its ticket is now stale). Without the lock, its
+        // stash could land after this clear and leak into the new session.
+        {
+            let _pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
+            *self
+                .recorded_datetime
+                .lock()
+                .expect("recorded datetime lock poisoned") = None;
+        }
         Some(PreviewTicket { generation })
     }
 
@@ -187,8 +212,19 @@ impl PreviewController {
     /// held at once).
     pub fn set_source(&self, source: Box<dyn DvSource + Send>) {
         self.finalize_attached();
-        let mut pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
-        pipeline.source = Some(source);
+        {
+            let mut pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
+            pipeline.source = Some(source);
+            // A new source may carry a different tape (or none) — the old
+            // source's recorded datetime (issue #11) must not carry over.
+            // Cleared in the same critical section as the swap: a streamer
+            // that already decoded an old-source frame stashes under this
+            // same lock, so its stash can only land *before* this clear.
+            *self
+                .recorded_datetime
+                .lock()
+                .expect("recorded datetime lock poisoned") = None;
+        }
     }
 
     /// Empties the source slot (the active source disappeared) and stops the
@@ -253,11 +289,26 @@ impl PreviewController {
                     let standard = VideoStandard::of_image(&image)
                         .or_else(|| VideoStandard::of_frame(&frame))
                         .unwrap_or(VideoStandard::Pal);
-                    Some((image, audio, standard))
+                    let datetime = extract_recorded_datetime(&frame);
+                    // Only a frame that actually carries valid packs updates
+                    // the snapshot (issue #11) — a frame without them (most
+                    // tapes) leaves the last-seen value in place, so it
+                    // survives dropouts and frames whose packs simply weren't
+                    // repeated. Stashed under the pipeline lock with a fresh
+                    // ownership check, so it serializes with the resets in
+                    // `begin`/`set_source` — a stale streamer's stash can
+                    // never land after (and survive) a reset.
+                    if datetime.is_some() && self.owns(ticket) {
+                        *self
+                            .recorded_datetime
+                            .lock()
+                            .expect("recorded datetime lock poisoned") = datetime;
+                    }
+                    Some((image, audio, standard, datetime))
                 }
             }
         };
-        let Some((image, audio, standard)) = decoded else {
+        let Some((image, audio, standard, datetime)) = decoded else {
             return PreviewEvent::NoSignal;
         };
         let jpeg = encode_jpeg(&image);
@@ -270,7 +321,7 @@ impl PreviewController {
             let mut recording = self.recording.lock().expect("recording lock poisoned");
             let broke = recording
                 .as_mut()
-                .is_some_and(|recorder| recorder.write(&image, &audio, standard).is_break());
+                .is_some_and(|recorder| recorder.write(&image, &audio, standard, datetime).is_break());
             if broke {
                 recording.take()
             } else {
@@ -312,7 +363,18 @@ impl PreviewController {
         if recording.is_some() {
             return Err("a recording is already in progress".into());
         }
-        let mut recorder = Recorder::new(sink, path, emit);
+        // Seed the recorder with the datetime already detected this session
+        // (issue #11): the tape position where the captured footage *starts*.
+        // If none is known yet (packs are not guaranteed before the first
+        // written frame), the tee latches the first frame that carries them —
+        // see `Recorder::write`. Deliberately not a live handle: the value
+        // must not drift toward the *end* of the footage as later frames
+        // update the session snapshot.
+        let initial_datetime = *self
+            .recorded_datetime
+            .lock()
+            .expect("recorded datetime lock poisoned");
+        let mut recorder = Recorder::new(sink, path, emit, initial_datetime);
         recorder.announce();
         *recording = Some(recorder);
         Ok(())
@@ -444,6 +506,19 @@ impl PreviewController {
                 recorded_ms: 0,
             },
         }
+    }
+
+    /// The cassette's recorded date/time (issue #11), so the UI can render
+    /// it once the preview has decoded a frame that carries it. `None`
+    /// until the first such frame in this session, or when the source's
+    /// tape (or the tape stretch played so far) carries no cassette
+    /// metadata at all — most consumer tapes carry none, so this is an
+    /// expected steady state, not an error.
+    pub fn recorded_datetime(&self) -> Option<RecordedDatetime> {
+        *self
+            .recorded_datetime
+            .lock()
+            .expect("recorded datetime lock poisoned")
     }
 }
 
@@ -1054,6 +1129,99 @@ mod tests {
             times[1] - times[0],
             VideoStandard::Pal.frame_interval() * 3,
             "one frame slot plus two dropout slots sit between the frames",
+        );
+    }
+
+    fn sample_datetime() -> RecordedDatetime {
+        RecordedDatetime {
+            year: 2003,
+            month: 7,
+            day: 14,
+            hour: 21,
+            minute: 30,
+            second: 0,
+        }
+    }
+
+    /// A one-frame PAL clip carrying [`sample_datetime`]'s cassette metadata.
+    fn datetime_clip() -> Vec<u8> {
+        synth::encode_frame_with_datetime(
+            VideoStandard::Pal,
+            [1, 2, 3],
+            synth::SynthTone::SILENT,
+            sample_datetime(),
+        )
+        .as_bytes()
+        .to_vec()
+    }
+
+    #[test]
+    fn recorded_datetime_is_none_before_any_frame_carries_it() {
+        let controller = controller();
+
+        assert_eq!(controller.recorded_datetime(), None);
+    }
+
+    #[test]
+    fn recorded_datetime_picks_up_the_first_frame_that_carries_valid_packs() {
+        let controller = controller_with(Box::new(MockDvSource::from_bytes(datetime_clip())));
+        let ticket = controller.begin().expect("preview begins");
+
+        controller.next_event(&ticket);
+
+        assert_eq!(controller.recorded_datetime(), Some(sample_datetime()));
+    }
+
+    #[test]
+    fn recorded_datetime_survives_a_dropout_within_the_same_session() {
+        let mut clip = datetime_clip();
+        clip.extend_from_slice(synth::encode_dropout(VideoStandard::Pal).as_bytes());
+        let controller = controller_with(Box::new(MockDvSource::from_bytes(clip)));
+        let ticket = controller.begin().expect("preview begins");
+
+        controller.next_event(&ticket); // the frame carrying the packs
+        controller.next_event(&ticket); // the dropout
+
+        assert_eq!(
+            controller.recorded_datetime(),
+            Some(sample_datetime()),
+            "signal loss must not clear the last-seen recorded datetime",
+        );
+    }
+
+    #[test]
+    fn recorded_datetime_resets_when_a_new_preview_session_starts() {
+        let controller = controller_with(Box::new(MockDvSource::from_bytes(datetime_clip())));
+        let ticket = controller.begin().expect("preview begins");
+        controller.next_event(&ticket);
+        assert_eq!(controller.recorded_datetime(), Some(sample_datetime()));
+
+        controller.stop();
+        let ticket = controller.begin().expect("preview restarts");
+
+        assert_eq!(
+            controller.recorded_datetime(),
+            None,
+            "a new preview session must not carry over the previous session's timestamp",
+        );
+        controller.next_event(&ticket);
+        assert_eq!(controller.recorded_datetime(), Some(sample_datetime()));
+    }
+
+    #[test]
+    fn recorded_datetime_resets_when_the_source_changes() {
+        let controller = controller_with(Box::new(MockDvSource::from_bytes(datetime_clip())));
+        let ticket = controller.begin().expect("preview begins");
+        controller.next_event(&ticket);
+        assert_eq!(controller.recorded_datetime(), Some(sample_datetime()));
+
+        // A different source carrying no cassette metadata.
+        controller.set_source(source_of([9, 9, 9]));
+
+        assert_eq!(
+            controller.recorded_datetime(),
+            None,
+            "switching sources must not carry over the old source's timestamp",
         );
     }
 

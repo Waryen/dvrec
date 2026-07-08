@@ -43,8 +43,16 @@ h1 {
   text-align: left;
 }
 
-.source-panel {
+.source-column {
   width: 260px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 1.5em;
+}
+
+.source-panel {
+  width: 100%;
   flex: none;
 }
 
@@ -131,6 +139,57 @@ h1 {
   margin: 0.5em 0 0;
   font-size: 0.8em;
   color: #b3261e;
+}
+
+.cassette-panel {
+  width: 100%;
+  text-align: left;
+}
+
+.cassette-header {
+  font-size: 0.8em;
+  letter-spacing: 0.08em;
+  opacity: 0.75;
+  margin-bottom: 0.4em;
+}
+
+.cassette-title {
+  font-weight: 600;
+}
+
+.cassette-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0.55em 0;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.16);
+}
+
+.cassette-label {
+  font-size: 0.78em;
+  opacity: 0.65;
+}
+
+.cassette-value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78em;
+  font-weight: 700;
+}
+
+.cassette-value-unavailable {
+  font-family: inherit;
+  font-weight: 500;
+  opacity: 0.55;
+}
+
+.cassette-note {
+  margin: 0.7em 0 0;
+  padding: 0.65em 0.8em;
+  border-radius: 8px;
+  background: rgba(128, 128, 128, 0.08);
+  font-size: 0.75em;
+  line-height: 1.45;
+  opacity: 0.75;
 }
 
 .preview-column {
@@ -561,5 +620,9 @@ h1 {
 
   .recording-pane {
     background: rgba(255, 255, 255, 0.04);
+  }
+
+  .cassette-note {
+    background: rgba(255, 255, 255, 0.06);
   }
 }

@@ -28,15 +28,18 @@ describe("App shell", () => {
           return Promise.resolve("stopped");
         case "recording_state":
           return Promise.resolve({ state: "idle", path: null, recordedMs: 0 });
+        case "cassette_metadata":
+          return Promise.resolve(null);
         default:
           return Promise.resolve({ sources: [], activeId: null });
       }
     });
   });
 
-  it("hosts the source, preview, transport and record panels", async () => {
+  it("hosts the source, cassette, preview, transport and record panels", async () => {
     render(<App />);
     expect(await screen.findByText("SOURCE")).toBeInTheDocument();
+    expect(screen.getByText("CASSETTE")).toBeInTheDocument();
     expect(screen.getByText("LIVE PREVIEW")).toBeInTheDocument();
     expect(screen.getByText("TAPE POSITION")).toBeInTheDocument();
     expect(screen.getByText("OUTPUT")).toBeInTheDocument();

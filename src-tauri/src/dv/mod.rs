@@ -5,6 +5,7 @@ pub mod audio;
 pub mod decoder;
 #[cfg(all(target_os = "windows", feature = "firewire-source"))]
 pub mod firewire;
+pub mod metadata;
 pub mod mock_source;
 pub mod pacing;
 pub mod preview;
@@ -217,7 +218,10 @@ pub enum TransportState {
 /// The backend abstraction over a connected DV device: it emits raw DV frames
 /// and accepts AV/C transport commands (ADR-0002 — streaming and transport
 /// share one port because they are the same physical deck sharing one
-/// lifetime). Cassette metadata (issue #11) is still out of scope.
+/// lifetime). Cassette metadata (issue #11) is read from those same raw
+/// frames by [`metadata::extract_recorded_datetime`], a stage above this
+/// port rather than part of it — one DV parse covers both preview and
+/// metadata.
 pub trait DvSource {
     /// Polls the source for its next frame; a source never "ends" — it either
     /// yields a frame or reports that the signal is currently lost. A source
