@@ -5,6 +5,14 @@ import App from "./App";
 const invokeMock = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => invokeMock(...args),
+  // The record panel opens a status Channel; the shell tests never push events.
+  Channel: class {
+    onmessage: (message: unknown) => void = () => {};
+  },
+}));
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: vi.fn(),
 }));
 
 describe("App shell", () => {
@@ -18,17 +26,21 @@ describe("App shell", () => {
           return Promise.resolve({ name: "dvrec", version: "0.1.0" });
         case "transport_state":
           return Promise.resolve("stopped");
+        case "recording_state":
+          return Promise.resolve({ state: "idle", path: null });
         default:
           return Promise.resolve({ sources: [], activeId: null });
       }
     });
   });
 
-  it("hosts the source, preview and transport panels", async () => {
+  it("hosts the source, preview, transport and record panels", async () => {
     render(<App />);
     expect(await screen.findByText("SOURCE")).toBeInTheDocument();
     expect(screen.getByText("LIVE PREVIEW")).toBeInTheDocument();
     expect(screen.getByText("TAPE POSITION")).toBeInTheDocument();
+    expect(screen.getByText("OUTPUT")).toBeInTheDocument();
+    expect(screen.getByText("RECORDING")).toBeInTheDocument();
   });
 
   it("renders the app name and version returned from the backend", async () => {
