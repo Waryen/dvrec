@@ -116,6 +116,24 @@ mod tests {
     fn open_rejects_an_unknown_id() {
         assert!(DvSourceProvider.open("not-a-source").is_none());
     }
+
+    #[test]
+    fn the_bundled_fixture_carries_its_recorded_datetime() {
+        let detected = DvSourceProvider.scan();
+
+        let mut source = DvSourceProvider
+            .open(&detected[0].id)
+            .expect("a detected source must open");
+
+        let crate::dv::DvSignal::Frame(first) = source.next_signal() else {
+            panic!("fixture yields a first frame");
+        };
+        assert_eq!(
+            crate::dv::metadata::extract_recorded_datetime(&first),
+            Some(crate::dv::synth::FIXTURE_RECORDED_DATETIME),
+            "the regenerated fixture must carry the design doc's cassette metadata",
+        );
+    }
 }
 
 #[cfg(all(
