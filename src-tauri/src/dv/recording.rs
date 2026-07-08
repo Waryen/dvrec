@@ -30,6 +30,16 @@
 //! while it still owns the current generation, so a stale detached loop can't
 //! finalize its successor's recording. Transitions cross to the UI as
 //! [`RecordingStatusEvent`] over a Tauri `Channel`.
+//!
+//! ## Pause / resume (issue #9)
+//!
+//! Pausing does not stop the tee — the pipeline keeps decoding and pumping
+//! frames through [`Recorder::write`] exactly as before — it makes each write
+//! a no-op that neither reaches the sink nor advances either timestamp
+//! counter. Because both output clocks are counter-derived (video: frame index
+//! × interval; audio: cumulative samples ÷ sample rate), the next frame
+//! written after a resume lands on the next contiguous grid slot with no
+//! bookkeeping of wall-clock time and no gap or overlap in the file.
 
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -95,13 +105,18 @@ impl RecordingSinkFactory for ProductionSinkFactory {
 }
 
 /// A UI-facing recording transition, pushed over the status channel. Serializes
-/// as `{"state":"recording","path":…}` / `{"state":"stopped","path":…}` /
-/// `{"state":"error","message":…}`.
+/// as `{"state":"recording","path":…}` / `{"state":"paused","path":…}` /
+/// `{"state":"stopped","path":…}` / `{"state":"error","message":…}`. Resuming
+/// from a pause re-emits `Recording`, not a distinct "resumed" event — from the
+/// UI's perspective a resumed recording is simply recording again.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum RecordingStatusEvent {
-    /// Recording has begun; the file is being written to `path`.
+    /// Recording has begun (or resumed); the file is being written to `path`.
     Recording { path: String },
+    /// Recording is paused: frames arriving on the tee are being skipped, not
+    /// written to `path`.
+    Paused { path: String },
     /// Recording finalized cleanly (explicit stop, or stream teardown).
     Stopped { path: String },
     /// Recording failed and was abandoned mid-stream.
@@ -117,12 +132,13 @@ pub struct RecordingOutcome {
 }
 
 /// Whether a recording is currently in progress, for the `recording_state`
-/// query. Serializes as `"idle"` / `"recording"`.
+/// query. Serializes as `"idle"` / `"recording"` / `"paused"`.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum RecordingLifecycle {
     Idle,
     Recording,
+    Paused,
 }
 
 /// A snapshot of the recording lifecycle, so the UI can render the right state
@@ -155,6 +171,15 @@ struct Pinned {
 /// index and the cumulative audio PCM written (the two independent timestamp
 /// clocks), and carries the status emitter so the loop can report
 /// teardown/failure without threading a channel through every call.
+///
+/// Pause/resume (issue #9) is count-based, not wall-clock based: a paused
+/// recorder simply skips the write for every frame the tee offers it, without
+/// advancing `video_frame_index` or `audio_samples_written`. Since both output
+/// timestamps are derived from those counters (index × frame interval; samples
+/// ÷ sample rate — see [`Recorder::write_inner`]), the next frame written after
+/// a resume lands on the very next contiguous grid slot. Paused wall-clock time
+/// is excluded from the file with no bookkeeping of its own, and there is no
+/// gap or overlap at the seam.
 pub(crate) struct Recorder {
     sink: Box<dyn RecordingSink>,
     path: PathBuf,
@@ -164,6 +189,9 @@ pub(crate) struct Recorder {
     video_frame_index: u64,
     /// Stereo sample-frames (per channel) muxed so far, for the audio clock.
     audio_samples_written: u64,
+    /// While `true`, `write` is a no-op: frames are consumed without touching
+    /// the sink or either counter (see the struct doc for why this is enough).
+    paused: bool,
     emit: RecordingStatusEmit,
 }
 
@@ -175,6 +203,7 @@ impl Recorder {
             pinned: None,
             video_frame_index: 0,
             audio_samples_written: 0,
+            paused: false,
             emit,
         }
     }
@@ -191,21 +220,60 @@ impl Recorder {
         });
     }
 
-    /// Tees one decoded frame into the sink. On the first frame it lazily opens
-    /// the sink at the frame's geometry, pinning the standard. A write failure
-    /// (encoder error, or a later frame whose standard/geometry no longer
-    /// matches the pinned one) ends the recording: the error is surfaced and
-    /// [`ControlFlow::Break`] tells the caller to detach this recorder and
-    /// finalize it *outside the lock* via [`Recorder::abandon`] — the blocking
-    /// sink finalize must never run under a lock the IPC commands take. Signal
-    /// loss never reaches here — the decode loop only tees actual frames — so
-    /// recording simply skips dropouts.
+    /// Whether the recorder is currently paused (issue #9).
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Sets the paused flag directly, with no status emission. Kept alongside
+    /// [`Recorder::pause`]/[`Recorder::resume`] (which do emit) for tests and
+    /// callers that manage their own status announcements.
+    pub(crate) fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
+    /// Pauses the recording and announces the transition. The flag flips and
+    /// the status is emitted together so a caller holding the recording lock
+    /// (see [`crate::dv::preview::PreviewController::pause_recording`]) does it
+    /// in one call, mirroring [`Recorder::announce`].
+    pub(crate) fn pause(&mut self) {
+        self.set_paused(true);
+        (self.emit)(RecordingStatusEvent::Paused {
+            path: self.path.display().to_string(),
+        });
+    }
+
+    /// Resumes a paused recording and re-announces `Recording` — there is no
+    /// distinct "resumed" event; from the UI's perspective a resumed recording
+    /// is simply recording again.
+    pub(crate) fn resume(&mut self) {
+        self.set_paused(false);
+        (self.emit)(RecordingStatusEvent::Recording {
+            path: self.path.display().to_string(),
+        });
+    }
+
+    /// Tees one decoded frame into the sink. While paused, the frame is
+    /// consumed as a no-op — neither the sink nor either timestamp counter is
+    /// touched (see the struct doc for why that alone implements pause/resume).
+    /// Otherwise, on the first frame it lazily opens the sink at the frame's
+    /// geometry, pinning the standard. A write failure (encoder error, or a
+    /// later frame whose standard/geometry no longer matches the pinned one)
+    /// ends the recording: the error is surfaced and [`ControlFlow::Break`]
+    /// tells the caller to detach this recorder and finalize it *outside the
+    /// lock* via [`Recorder::abandon`] — the blocking sink finalize must never
+    /// run under a lock the IPC commands take. Signal loss never reaches here —
+    /// the decode loop only tees actual frames — so recording simply skips
+    /// dropouts.
     pub(crate) fn write(
         &mut self,
         image: &RgbImage,
         audio: &AudioFrame,
         standard: VideoStandard,
     ) -> ControlFlow<()> {
+        if self.paused {
+            return ControlFlow::Continue(());
+        }
         match self.write_inner(image, audio, standard) {
             Ok(()) => ControlFlow::Continue(()),
             Err(message) => {
@@ -697,6 +765,219 @@ mod tests {
             .expect_err("stopping with nothing recording must error");
 
         assert!(error.contains("no recording"), "got: {error}");
+    }
+
+    #[test]
+    fn a_paused_recorder_write_is_a_no_op_that_never_touches_the_sink() {
+        // Lower-level than the controller integration test: exercises
+        // `Recorder::write`'s early return directly, via `set_paused`/
+        // `is_paused` rather than the controller's `pause`/`resume` (which
+        // additionally emit status). Confirms the sink isn't even *opened*
+        // while paused — a paused write does nothing at all, not just skip
+        // the frame counters.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (_events, emit) = collector();
+        let mut recorder = Recorder::new(FakeSink::new(&log), path, emit);
+
+        assert!(!recorder.is_paused(), "a fresh recorder starts unpaused");
+        recorder.set_paused(true);
+        assert!(recorder.is_paused());
+
+        let image = RgbImage::solid(720, 576, [1, 2, 3]);
+        let audio = AudioFrame::silent(VideoStandard::Pal.audio_samples_per_frame());
+        let outcome = recorder.write(&image, &audio, VideoStandard::Pal);
+
+        assert_eq!(outcome, ControlFlow::Continue(()), "a paused write is not an error");
+        let log = log.lock().unwrap();
+        assert_eq!(log.begins, 0, "a paused recorder never even opens the sink");
+        assert_eq!(log.video_writes, 0);
+        assert_eq!(log.audio_writes, 0);
+    }
+
+    #[test]
+    fn pause_skips_writes_and_resume_continues_the_grid_with_no_gap() {
+        // The headline acceptance test (issue #9): pause is a count-based
+        // skip, not a wall-clock gap. Frames pumped while paused must not
+        // reach the sink or advance either counter, so the frames recorded
+        // before and after the pause land on one contiguous grid —
+        // n × frame_interval, with no jump at the seam.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller = controller_over(synth::clip(VideoStandard::Pal, &[[1, 2, 3]]));
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path.clone(), emit)
+            .expect("recording attaches");
+
+        // Two frames recorded before the pause.
+        controller.next_event(&ticket);
+        controller.next_event(&ticket);
+
+        controller.pause_recording().expect("pauses a running recording");
+        assert_eq!(
+            controller.recording_snapshot().state,
+            RecordingLifecycle::Paused,
+            "the snapshot reflects the pause",
+        );
+
+        // Three frames pumped while paused: must not be written.
+        controller.next_event(&ticket);
+        controller.next_event(&ticket);
+        controller.next_event(&ticket);
+        assert_eq!(
+            log.lock().unwrap().video_writes,
+            2,
+            "frames pumped while paused must not reach the sink",
+        );
+        assert_eq!(
+            log.lock().unwrap().audio_writes,
+            2,
+            "audio, too, is skipped while paused",
+        );
+
+        controller.resume_recording().expect("resumes a paused recording");
+        assert_eq!(
+            controller.recording_snapshot().state,
+            RecordingLifecycle::Recording,
+            "the snapshot reports recording again after resume",
+        );
+
+        // Two more frames recorded after resume.
+        controller.next_event(&ticket);
+        controller.next_event(&ticket);
+
+        controller.stop_recording().expect("stops cleanly");
+
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log.video_writes, 4,
+            "only the four frames outside the pause are written",
+        );
+        let interval = VideoStandard::Pal.frame_interval();
+        let expected: Vec<Duration> = (0..4u32).map(|n| interval * n).collect();
+        assert_eq!(
+            log.video_timestamps, expected,
+            "timestamps are exactly n × frame_interval — contiguous, no jump across the pause",
+        );
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                RecordingStatusEvent::Recording {
+                    path: path.display().to_string()
+                },
+                RecordingStatusEvent::Paused {
+                    path: path.display().to_string()
+                },
+                RecordingStatusEvent::Recording {
+                    path: path.display().to_string()
+                },
+                RecordingStatusEvent::Stopped {
+                    path: path.display().to_string()
+                },
+            ],
+            "paused emits once, resume re-emits recording (no distinct 'resumed' event)",
+        );
+    }
+
+    #[test]
+    fn stream_teardown_while_paused_still_finalizes_a_valid_file() {
+        // Pausing must not change how teardown behaves: `stop` (and the other
+        // deterministic teardowns) call `finish` regardless of the paused
+        // flag, so a recording paused when the preview stops still closes a
+        // valid file.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller = controller_over(synth::clip(VideoStandard::Pal, &[[1, 2, 3]]));
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path, emit)
+            .expect("recording attaches");
+
+        controller.next_event(&ticket);
+        controller.pause_recording().expect("pauses");
+
+        controller.stop();
+
+        assert_eq!(
+            log.lock().unwrap().finishes,
+            1,
+            "teardown finalizes even while paused",
+        );
+        assert!(
+            matches!(
+                events.lock().unwrap().last(),
+                Some(RecordingStatusEvent::Stopped { .. })
+            ),
+            "a paused recording still tears down to a clean stop, not silent loss",
+        );
+    }
+
+    #[test]
+    fn pausing_when_idle_is_a_clear_error() {
+        let controller = controller_over(synth::clip(VideoStandard::Pal, &[[1, 2, 3]]));
+
+        let error = controller
+            .pause_recording()
+            .expect_err("pausing with nothing recording must error");
+
+        assert!(error.contains("no recording"), "got: {error}");
+    }
+
+    #[test]
+    fn resuming_when_idle_is_a_clear_error() {
+        let controller = controller_over(synth::clip(VideoStandard::Pal, &[[1, 2, 3]]));
+
+        let error = controller
+            .resume_recording()
+            .expect_err("resuming with nothing recording must error");
+
+        assert!(error.contains("no recording"), "got: {error}");
+    }
+
+    #[test]
+    fn resuming_a_recording_that_is_not_paused_is_a_clear_error() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller = controller_over(synth::clip(VideoStandard::Pal, &[[1, 2, 3]]));
+        let _ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (_events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path, emit)
+            .expect("recording attaches");
+
+        let error = controller
+            .resume_recording()
+            .expect_err("resuming a recording that isn't paused must error");
+
+        assert!(error.contains("not paused"), "got: {error}");
+    }
+
+    #[test]
+    fn pausing_an_already_paused_recording_is_a_clear_error() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller = controller_over(synth::clip(VideoStandard::Pal, &[[1, 2, 3]]));
+        let _ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (_events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path, emit)
+            .expect("recording attaches");
+        controller.pause_recording().expect("first pause succeeds");
+
+        let error = controller
+            .pause_recording()
+            .expect_err("pausing an already-paused recording must error");
+
+        assert!(error.contains("already paused"), "got: {error}");
     }
 
     #[test]

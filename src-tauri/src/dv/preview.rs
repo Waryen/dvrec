@@ -351,6 +351,40 @@ impl PreviewController {
         }
     }
 
+    /// Pauses the in-progress recording (issue #9): the tee keeps consuming
+    /// frames from the pipeline but they are written to nothing, so paused
+    /// wall-clock time never lands in the output file (see the [`Recorder`]
+    /// doc for why that alone is a correct pause). Mirrors the locking
+    /// discipline of [`PreviewController::stop_recording`]: takes the
+    /// recording lock, mutates and emits under it, and never touches the
+    /// pipeline lock while holding it.
+    pub fn pause_recording(&self) -> Result<(), String> {
+        let mut recording = self.recording.lock().expect("recording lock poisoned");
+        let Some(recorder) = recording.as_mut() else {
+            return Err("no recording is in progress".into());
+        };
+        if recorder.is_paused() {
+            return Err("recording is already paused".into());
+        }
+        recorder.pause();
+        Ok(())
+    }
+
+    /// Resumes a paused recording (issue #9), re-announcing `Recording` on the
+    /// status channel — there is no distinct "resumed" event. Same locking
+    /// discipline as [`PreviewController::pause_recording`].
+    pub fn resume_recording(&self) -> Result<(), String> {
+        let mut recording = self.recording.lock().expect("recording lock poisoned");
+        let Some(recorder) = recording.as_mut() else {
+            return Err("no recording is in progress".into());
+        };
+        if !recorder.is_paused() {
+            return Err("recording is not paused".into());
+        }
+        recorder.resume();
+        Ok(())
+    }
+
     /// Finalizes an in-progress recording as a *streaming loop* tears down
     /// (closed channel, observed stop), but only when the exiting loop still
     /// owns the current generation. A stale detached loop — one whose preview
@@ -365,10 +399,15 @@ impl PreviewController {
     }
 
     /// The current recording lifecycle, so the UI can render the right state on
-    /// load.
+    /// load. A paused recorder still has a `path` — it's the same in-progress
+    /// file, just not currently being written to.
     pub fn recording_snapshot(&self) -> RecordingSnapshot {
         let recording = self.recording.lock().expect("recording lock poisoned");
         match recording.as_ref() {
+            Some(recorder) if recorder.is_paused() => RecordingSnapshot {
+                state: RecordingLifecycle::Paused,
+                path: Some(recorder.path()),
+            },
             Some(recorder) => RecordingSnapshot {
                 state: RecordingLifecycle::Recording,
                 path: Some(recorder.path()),
