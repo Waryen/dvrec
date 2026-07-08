@@ -29,7 +29,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
 }));
 
 const FOLDER = "/home/user/Videos";
-const SAVED = "/home/user/Videos/capture.mp4";
+const SAVED = "/home/user/Videos/holiday_tape.mp4";
 
 function pushStatus(status: unknown) {
   act(() => {
@@ -43,7 +43,7 @@ async function chooseFolder(folder = FOLDER) {
   await screen.findByDisplayValue(folder);
 }
 
-function typeFileName(name = "capture") {
+function typeFileName(name = "holiday_tape") {
   fireEvent.change(screen.getByLabelText(/file name/i), {
     target: { value: name },
   });
@@ -51,7 +51,7 @@ function typeFileName(name = "capture") {
 
 // Fill both output fields and click Start, awaiting the start_recording call so
 // its resolved promise flushes inside act().
-async function startRecording(folder = FOLDER, name = "capture") {
+async function startRecording(folder = FOLDER, name = "holiday_tape") {
   await chooseFolder(folder);
   typeFileName(name);
   fireEvent.click(screen.getByRole("button", { name: /start recording/i }));
@@ -196,7 +196,7 @@ describe("Record panel", () => {
 
     invokeMock.mockImplementation((command: unknown) =>
       command === "start_recording"
-        ? Promise.reject("File already exists: capture.mp4")
+        ? Promise.reject("File already exists: holiday_tape.mp4")
         : Promise.resolve({ state: "idle", path: null }),
     );
     fireEvent.click(screen.getByRole("button", { name: /start recording/i }));
@@ -280,5 +280,87 @@ describe("Record panel", () => {
     expect(
       screen.getByRole("button", { name: /start recording/i }),
     ).toBeInTheDocument();
+  });
+
+  it("re-syncs to idle when Stop rejects because the backend already finalized", async () => {
+    render(<RecordPanel />);
+    await screen.findByRole("button", { name: /start recording/i });
+    await startRecording();
+    pushStatus({ state: "recording", path: SAVED });
+    expect(screen.getByText("REC")).toBeInTheDocument();
+
+    // The backend tore down first, so its Stop rejects — but the authoritative
+    // snapshot is idle, so the panel must leave REC, not stay stuck.
+    invokeMock.mockImplementation((command: unknown) => {
+      if (command === "stop_recording")
+        return Promise.reject("no recording is in progress");
+      if (command === "recording_state")
+        return Promise.resolve({ state: "idle", path: null });
+      return Promise.resolve(undefined);
+    });
+    fireEvent.click(screen.getByRole("button", { name: /stop/i }));
+
+    expect(await screen.findByText("READY")).toBeInTheDocument();
+    expect(screen.queryByText("REC")).toBeNull();
+    expect(
+      screen.queryByText(/no recording is in progress/i),
+    ).toBeNull();
+    expect(
+      screen.getByRole("button", { name: /start recording/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("stays REC and surfaces the error when Stop rejects but the backend is still recording", async () => {
+    render(<RecordPanel />);
+    await screen.findByRole("button", { name: /start recording/i });
+    await startRecording();
+    pushStatus({ state: "recording", path: SAVED });
+
+    invokeMock.mockImplementation((command: unknown) => {
+      if (command === "stop_recording") return Promise.reject("transient failure");
+      if (command === "recording_state")
+        return Promise.resolve({ state: "recording", path: SAVED });
+      return Promise.resolve(undefined);
+    });
+    fireEvent.click(screen.getByRole("button", { name: /stop/i }));
+
+    expect(await screen.findByText(/transient failure/i)).toBeInTheDocument();
+    expect(screen.getByText("REC")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /stop/i })).toBeInTheDocument();
+  });
+
+  it("polls recording_state while recording and returns to idle if the backend stopped without a channel", async () => {
+    // A panel remounted mid-recording is REC (from the snapshot) but holds no
+    // status channel, so only the poll can notice the backend has finalized.
+    vi.useFakeTimers();
+    try {
+      let backendState: "recording" | "idle" = "recording";
+      invokeMock.mockImplementation((command: unknown) =>
+        command === "recording_state"
+          ? Promise.resolve({
+              state: backendState,
+              path: backendState === "recording" ? SAVED : null,
+            })
+          : Promise.resolve(undefined),
+      );
+
+      render(<RecordPanel />);
+      // Flush the mount snapshot (a microtask, not a timer) → REC.
+      await act(async () => {});
+      expect(screen.getByText("REC")).toBeInTheDocument();
+
+      // The backend finalizes; the next 2s poll must discover idle.
+      backendState = "idle";
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+
+      expect(screen.getByText("READY")).toBeInTheDocument();
+      expect(screen.queryByText("REC")).toBeNull();
+      // A poll that finds idle claims no saved path (it knows none).
+      expect(screen.queryByText(/saved as/i)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

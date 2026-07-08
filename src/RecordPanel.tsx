@@ -8,6 +8,12 @@ import { open } from "@tauri-apps/plugin-dialog";
 /// reports `recording`, and a `stopped`/`error` event (own Stop or backend-side
 /// teardown, e.g. the preview stream ending) returns the panel to idle. On mount
 /// it reads `recording_state` so it opens in sync with an already-running record.
+///
+/// The backend snapshot (`recording_state`) is the authority on liveness, not
+/// the panel's local flag: on a failed Stop we re-sync from it (the backend may
+/// have already finalized, so its Stop rejects), and while REC we poll it, so a
+/// dead or absent status channel — e.g. a panel remounted mid-recording, which
+/// has no channel — can never leave the pill stuck on REC.
 
 type RecordingStatusEvent =
   | { state: "recording"; path: string }
@@ -37,6 +43,22 @@ function RecordPanel() {
       .then((snapshot) => setRecording(snapshot.state === "recording"))
       .catch((e) => setError(String(e)));
   }, []);
+
+  // While recording, poll the authoritative snapshot on a modest interval, so a
+  // dead/absent status channel (e.g. a panel remounted mid-recording) can't
+  // leave the pill stuck on REC: discovering the backend idle returns to READY.
+  // No saved-path is claimed here — a poll that finds idle knows no path.
+  useEffect(() => {
+    if (!recording) return;
+    const id = setInterval(() => {
+      invoke<RecordingSnapshot>("recording_state")
+        .then((snapshot) => {
+          if (snapshot.state !== "recording") setRecording(false);
+        })
+        .catch(() => {});
+    }, 2000);
+    return () => clearInterval(id);
+  }, [recording]);
 
   function handleStatus(event: RecordingStatusEvent) {
     switch (event.state) {
@@ -96,7 +118,21 @@ function RecordPanel() {
       setSavedPath(path);
       setError(null);
     } catch (e) {
-      setError(String(e));
+      // Stop can reject because the backend already finalized (teardown raced
+      // ahead of our click) — the local flag is not authoritative. Re-sync from
+      // the snapshot: if it is idle, transition out of REC instead of staying
+      // stuck; only surface the error if the backend still thinks it is
+      // recording.
+      try {
+        const snapshot = await invoke<RecordingSnapshot>("recording_state");
+        if (snapshot.state === "recording") {
+          setError(String(e));
+        } else {
+          setRecording(false);
+        }
+      } catch {
+        setError(String(e));
+      }
     }
   }
 

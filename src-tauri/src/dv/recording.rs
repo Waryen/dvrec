@@ -20,13 +20,16 @@
 //!
 //! ## Lifecycle & status
 //!
-//! `start` validates the destination, builds a sink from the injected factory,
-//! and attaches it to the pipeline — which requires the preview (capture)
-//! stream to be running, because recording rides on the frames the preview is
-//! already pulling. `stop` detaches and finalizes the sink into a complete
-//! file. If the stream tears down while recording (stop_preview, source loss),
-//! the loop finalizes the sink so nothing is silently lost. Transitions cross
-//! to the UI as [`RecordingStatusEvent`] over a Tauri `Channel`.
+//! `start` validates and claims the destination, builds a sink from the
+//! injected factory, and attaches it to the pipeline — which requires the
+//! preview (capture) stream to be running, because recording rides on the
+//! frames the preview is already pulling. `stop` detaches and finalizes the
+//! sink into a complete file. A deterministic teardown (stop_preview, a source
+//! change or loss) finalizes the recording explicitly, so it never silently
+//! rides across a preview restart; a streaming loop's own exit finalizes only
+//! while it still owns the current generation, so a stale detached loop can't
+//! finalize its successor's recording. Transitions cross to the UI as
+//! [`RecordingStatusEvent`] over a Tauri `Channel`.
 
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -34,7 +37,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use super::audio::AudioFrame;
+use super::audio::{AudioFrame, AUDIO_SAMPLE_RATE};
 use super::decoder::RgbImage;
 use super::VideoStandard;
 
@@ -49,8 +52,11 @@ mod media_foundation;
 /// frame's geometry and video standard (fixing the encoder's frame size and
 /// rate) are only known then, and pre-decoded envelopes (the Firewire spike)
 /// carry a geometry no raw-DV standard predicts, so the sink reads it off the
-/// image. Timestamps are wall-clock offsets from the first frame, derived by
-/// the caller from the frame index and the standard's frame interval.
+/// image. Timestamps are wall-clock offsets from the first frame: video from the
+/// frame index × the pinned standard's interval, audio from the cumulative PCM
+/// actually written (samples ÷ sample rate), so the two clocks stay exact
+/// independently rather than sharing the video grid (which would drift on NTSC,
+/// whose constant per-frame audio buffer does not match its frame interval).
 pub trait RecordingSink: Send {
     /// Opens the output and configures the encoder for `image`'s geometry.
     fn begin(&mut self, path: &Path, image: &RgbImage, standard: VideoStandard)
@@ -132,50 +138,68 @@ pub struct RecordingSnapshot {
 /// it without a Tauri dependency; production wires it to a `Channel`.
 pub type RecordingStatusEmit = Box<dyn FnMut(RecordingStatusEvent) + Send>;
 
-/// An attached recording session, held inside the preview pipeline and driven
-/// by its decode loop. Owns the sink, tracks how many frames have been written
-/// (for timestamps), and carries the status emitter so the loop can report
+/// The standard and geometry a recording is pinned to, fixed at `begin` from
+/// the first frame. The encoder is configured once for these; a later frame
+/// that disagrees (a mid-recording source/standard change) cannot be muxed into
+/// the same file, so the recording ends on the error path rather than feeding
+/// the encoder wrong-size buffers or retroactively rescaling past timestamps.
+#[derive(Clone, Copy)]
+struct Pinned {
+    standard: VideoStandard,
+    width: usize,
+    height: usize,
+}
+
+/// An attached recording session, driven by the pipeline's decode loop. Owns
+/// the sink, pins the standard/geometry at `begin`, tracks the video frame
+/// index and the cumulative audio PCM written (the two independent timestamp
+/// clocks), and carries the status emitter so the loop can report
 /// teardown/failure without threading a channel through every call.
 pub(crate) struct Recorder {
     sink: Box<dyn RecordingSink>,
     path: PathBuf,
-    display_path: String,
-    started: bool,
-    frame_index: u64,
+    /// `None` until the first frame opens the sink; `Some` fixes what every
+    /// later frame must match. Doubles as the "any frame written yet?" flag.
+    pinned: Option<Pinned>,
+    video_frame_index: u64,
+    /// Stereo sample-frames (per channel) muxed so far, for the audio clock.
+    audio_samples_written: u64,
     emit: RecordingStatusEmit,
 }
 
 impl Recorder {
     pub(crate) fn new(sink: Box<dyn RecordingSink>, path: PathBuf, emit: RecordingStatusEmit) -> Self {
-        let display_path = path.display().to_string();
         Recorder {
             sink,
             path,
-            display_path,
-            started: false,
-            frame_index: 0,
+            pinned: None,
+            video_frame_index: 0,
+            audio_samples_written: 0,
             emit,
         }
     }
 
     /// The path being recorded to, for the lifecycle snapshot.
     pub(crate) fn path(&self) -> String {
-        self.display_path.clone()
+        self.path.display().to_string()
     }
 
     /// Announces that recording has begun (emitted once, at attach time).
     pub(crate) fn announce(&mut self) {
         (self.emit)(RecordingStatusEvent::Recording {
-            path: self.display_path.clone(),
+            path: self.path.display().to_string(),
         });
     }
 
     /// Tees one decoded frame into the sink. On the first frame it lazily opens
-    /// the sink at the frame's geometry. A write failure ends the recording:
-    /// the error is surfaced, the sink is finalized best-effort (so a partial
-    /// file is still closed), and [`ControlFlow::Break`] tells the caller to
-    /// detach this recorder. Signal loss never reaches here — the decode loop
-    /// only tees actual frames — so recording simply skips dropouts.
+    /// the sink at the frame's geometry, pinning the standard. A write failure
+    /// (encoder error, or a later frame whose standard/geometry no longer
+    /// matches the pinned one) ends the recording: the error is surfaced and
+    /// [`ControlFlow::Break`] tells the caller to detach this recorder and
+    /// finalize it *outside the lock* via [`Recorder::abandon`] — the blocking
+    /// sink finalize must never run under a lock the IPC commands take. Signal
+    /// loss never reaches here — the decode loop only tees actual frames — so
+    /// recording simply skips dropouts.
     pub(crate) fn write(
         &mut self,
         image: &RgbImage,
@@ -186,9 +210,6 @@ impl Recorder {
             Ok(()) => ControlFlow::Continue(()),
             Err(message) => {
                 (self.emit)(RecordingStatusEvent::Error { message });
-                // Best-effort close of whatever was written; the recording is
-                // already lost, so a failure here is nothing more to report.
-                let _ = self.sink.finish();
                 ControlFlow::Break(())
             }
         }
@@ -200,28 +221,81 @@ impl Recorder {
         audio: &AudioFrame,
         standard: VideoStandard,
     ) -> Result<(), String> {
-        if !self.started {
-            self.sink.begin(&self.path, image, standard)?;
-            self.started = true;
-        }
-        let timestamp = standard.frame_interval() * self.frame_index as u32;
-        self.sink.write_video(image, timestamp)?;
-        self.sink.write_audio(audio, timestamp)?;
-        self.frame_index += 1;
+        let pinned = match self.pinned {
+            Some(pinned) => {
+                if pinned.standard != standard
+                    || pinned.width != image.width
+                    || pinned.height != image.height
+                {
+                    return Err(format!(
+                        "the capture standard or geometry changed mid-recording \
+                         ({}×{} {} → {}×{} {}); the recording was ended to keep the file intact",
+                        pinned.width,
+                        pinned.height,
+                        pinned.standard.label(),
+                        image.width,
+                        image.height,
+                        standard.label(),
+                    ));
+                }
+                pinned
+            }
+            None => {
+                self.sink.begin(&self.path, image, standard)?;
+                let pinned = Pinned {
+                    standard,
+                    width: image.width,
+                    height: image.height,
+                };
+                self.pinned = Some(pinned);
+                pinned
+            }
+        };
+        // Video rides the pinned frame grid: index × the pinned standard's
+        // interval, so a later frame can never retroactively rescale past
+        // sample times.
+        let video_timestamp = pinned.standard.frame_interval() * self.video_frame_index as u32;
+        self.sink.write_video(image, video_timestamp)?;
+        // Audio rides the PCM it has actually written, independent of the video
+        // clock. Each NTSC buffer carries a constant 1602 samples (33.375 ms),
+        // which does not match the 33.3667 ms frame interval; deriving audio
+        // time from the video index would drift ~0.9 s/hour and overlap sample
+        // times. Cumulative samples ÷ sample rate is exact per buffer.
+        let audio_timestamp = Duration::from_nanos(
+            self.audio_samples_written * 1_000_000_000 / AUDIO_SAMPLE_RATE as u64,
+        );
+        self.sink.write_audio(audio, audio_timestamp)?;
+        self.audio_samples_written += audio.frame_count() as u64;
+        self.video_frame_index += 1;
         Ok(())
     }
 
-    /// Finalizes the recording, emitting the terminal status. A clean finish
-    /// reports `stopped` and returns the path; a failed finalize reports
-    /// `error` and returns it, so an explicit `stop_recording` surfaces the
+    /// Finalizes the recording on an explicit stop or a clean teardown, emitting
+    /// the terminal status. A clean finish reports `stopped` and returns the
+    /// path. If *no* frame was ever captured (the sink never opened), the file
+    /// is only the claimed placeholder — remove it and report `error`, not a
+    /// phantom `Saved as` for a file that has no recording in it. A failed
+    /// finalize reports `error` and returns it, so `stop_recording` surfaces the
     /// failure to its caller.
     pub(crate) fn finish(mut self) -> Result<String, String> {
+        let display_path = self.path.display().to_string();
+        if self.pinned.is_none() {
+            let _ = self.sink.finish();
+            let _ = std::fs::remove_file(&self.path);
+            let message =
+                "recording stopped before any frames were captured — no file was written"
+                    .to_string();
+            (self.emit)(RecordingStatusEvent::Error {
+                message: message.clone(),
+            });
+            return Err(message);
+        }
         match self.sink.finish() {
             Ok(()) => {
                 (self.emit)(RecordingStatusEvent::Stopped {
-                    path: self.display_path.clone(),
+                    path: display_path.clone(),
                 });
-                Ok(self.display_path)
+                Ok(display_path)
             }
             Err(message) => {
                 (self.emit)(RecordingStatusEvent::Error {
@@ -229,6 +303,18 @@ impl Recorder {
                 });
                 Err(message)
             }
+        }
+    }
+
+    /// Closes a recording that has already failed and reported its error: the
+    /// sink is finalized best-effort (a partial file is still closed) with no
+    /// further status. Called by the tee *after* dropping the recording lock,
+    /// so the blocking mux finalize does not stall the IPC commands. If nothing
+    /// was ever written, the claimed placeholder is removed too.
+    pub(crate) fn abandon(mut self) {
+        let _ = self.sink.finish();
+        if self.pinned.is_none() {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }
@@ -241,13 +327,23 @@ const ILLEGAL_NAME_CHARS: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '
 /// The extension every recording is written with.
 const OUTPUT_EXTENSION: &str = ".mp4";
 
-/// Validates the destination folder and file name and resolves the final output
-/// path (`destination_folder / file_name.mp4`), returning a clear message for
-/// every rejection the UI can show. Rejects: a missing / non-directory /
-/// read-only destination; an empty name; a name carrying a path separator or
-/// other illegal character; and a name whose target file already exists (never
-/// overwrites — duplicate names are the caller's to resolve). The `.mp4`
-/// extension is appended, but not doubled if the user already typed it.
+/// Validates the destination folder and file name, then *claims* the final
+/// output path (`destination_folder / file_name.mp4`) by creating it eagerly,
+/// returning a clear message for every rejection the UI can show. Rejects: a
+/// missing / non-directory destination; an empty name; a name carrying a path
+/// separator or other illegal character; a name whose target file already
+/// exists (never overwrites — duplicate names are the caller's to resolve); and
+/// a destination the OS refuses to write. The `.mp4` extension is appended, but
+/// not doubled if the user already typed it.
+///
+/// The claim (`create_new`) is the authority on writability and duplicates: the
+/// OS is the real validator, which is correct on Windows ACLs where a folder's
+/// `FILE_ATTRIBUTE_READONLY` bit is routinely set on perfectly-writable user
+/// folders and does not prevent file creation. Claiming eagerly also closes a
+/// TOCTOU hole: the Media Foundation sink opens the file lazily at the first
+/// frame (truncating whatever is there), so a file that appears during a
+/// signal-loss stretch would otherwise be destroyed — holding the placeholder
+/// from the start reserves the name for our recording.
 pub fn resolve_output_path(destination_folder: &str, file_name: &str) -> Result<PathBuf, String> {
     let folder = Path::new(destination_folder);
     let metadata = std::fs::metadata(folder).map_err(|_| {
@@ -256,9 +352,12 @@ pub fn resolve_output_path(destination_folder: &str, file_name: &str) -> Result<
     if !metadata.is_dir() {
         return Err(format!("destination is not a folder: {destination_folder}"));
     }
-    // Reject a read-only folder up front, rather than failing deep in the sink
-    // after the UI has been told recording started. `readonly()` reads the mode
-    // bits, so a `0o555` folder is refused regardless of the running uid.
+    // On Unix the mode bits are a reliable, uid-independent signal, so a `0o555`
+    // folder is refused up front (this also keeps the read-only test
+    // deterministic under root, where the create probe below would succeed).
+    // On Windows `readonly()` reads `FILE_ATTRIBUTE_READONLY`, a false positive
+    // on ordinary user folders — there the eager claim is the only judge.
+    #[cfg(unix)]
     if metadata.permissions().readonly() {
         return Err(format!(
             "destination folder is not writable: {destination_folder}"
@@ -279,13 +378,29 @@ pub fn resolve_output_path(destination_folder: &str, file_name: &str) -> Result<
         format!("{trimmed}{OUTPUT_EXTENSION}")
     };
     let path = folder.join(&file_name);
-    if path.exists() {
-        return Err(format!(
-            "a file already exists at {} — choose a different name",
-            path.display()
-        ));
+    // Claim the path now. `create_new` fails atomically if the name is taken,
+    // and the OS reports a real ACL/permission denial here (unlike the readonly
+    // bit above). The empty placeholder the sink later overwrites is fine.
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(_file) => Ok(path),
+        Err(error) => match error.kind() {
+            std::io::ErrorKind::AlreadyExists => Err(format!(
+                "a file already exists at {} — choose a different name",
+                path.display()
+            )),
+            std::io::ErrorKind::PermissionDenied => Err(format!(
+                "destination folder is not writable: {destination_folder}"
+            )),
+            _ => Err(format!(
+                "cannot create the output file at {}: {error}",
+                path.display()
+            )),
+        },
     }
-    Ok(path)
 }
 
 #[cfg(test)]
@@ -294,7 +409,9 @@ mod tests {
     use crate::dv::audio::MinimalDvAudioDecoder;
     use crate::dv::decoder::MinimalDvDecoder;
     use crate::dv::mock_source::MockDvSource;
-    use crate::dv::preview::{run_preview_stream, PreviewController, PreviewTicket, StreamMessage};
+    use crate::dv::preview::{
+        run_preview_stream, PreviewController, PreviewEvent, PreviewTicket, StreamMessage,
+    };
     use crate::dv::synth;
     use std::cell::Cell;
     use std::sync::{Arc, Mutex};
@@ -308,6 +425,8 @@ mod tests {
         audio_writes: usize,
         finishes: usize,
         begun_path: Option<PathBuf>,
+        video_timestamps: Vec<Duration>,
+        audio_timestamps: Vec<Duration>,
     }
 
     /// A test double for [`RecordingSink`] that both records its calls *and*
@@ -350,16 +469,20 @@ mod tests {
             Ok(())
         }
 
-        fn write_video(&mut self, _image: &RgbImage, _timestamp: Duration) -> Result<(), String> {
+        fn write_video(&mut self, _image: &RgbImage, timestamp: Duration) -> Result<(), String> {
             if self.fail_on_write {
                 return Err("simulated encoder failure".to_string());
             }
-            self.log.lock().unwrap().video_writes += 1;
+            let mut log = self.log.lock().unwrap();
+            log.video_writes += 1;
+            log.video_timestamps.push(timestamp);
             Ok(())
         }
 
-        fn write_audio(&mut self, _audio: &AudioFrame, _timestamp: Duration) -> Result<(), String> {
-            self.log.lock().unwrap().audio_writes += 1;
+        fn write_audio(&mut self, _audio: &AudioFrame, timestamp: Duration) -> Result<(), String> {
+            let mut log = self.log.lock().unwrap();
+            log.audio_writes += 1;
+            log.audio_timestamps.push(timestamp);
             Ok(())
         }
 
@@ -618,20 +741,22 @@ mod tests {
 
     #[test]
     fn the_mp4_extension_is_appended_but_never_doubled() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let base = dir.path().to_str().unwrap();
-
-        let plain = resolve_output_path(base, "holiday").unwrap();
+        // Each resolve claims its output, so give each a fresh folder rather
+        // than colliding on the same claimed name.
+        let plain_dir = tempfile::tempdir().expect("temp dir");
+        let plain = resolve_output_path(plain_dir.path().to_str().unwrap(), "holiday").unwrap();
         assert_eq!(plain.file_name().unwrap(), "holiday.mp4");
 
-        let typed = resolve_output_path(base, "holiday.mp4").unwrap();
+        let typed_dir = tempfile::tempdir().expect("temp dir");
+        let typed = resolve_output_path(typed_dir.path().to_str().unwrap(), "holiday.mp4").unwrap();
         assert_eq!(
             typed.file_name().unwrap(),
             "holiday.mp4",
             "a name that already ends in .mp4 must not become .mp4.mp4",
         );
 
-        let upper = resolve_output_path(base, "holiday.MP4").unwrap();
+        let upper_dir = tempfile::tempdir().expect("temp dir");
+        let upper = resolve_output_path(upper_dir.path().to_str().unwrap(), "holiday.MP4").unwrap();
         assert_eq!(
             upper.file_name().unwrap(),
             "holiday.MP4",
@@ -672,5 +797,245 @@ mod tests {
         std::fs::set_permissions(dir.path(), perms).unwrap();
 
         assert!(error.contains("not writable"), "got: {error}");
+    }
+
+    #[test]
+    fn stopping_before_any_frame_removes_the_placeholder_and_errors() {
+        // The output is claimed at start, so a placeholder exists before the
+        // first frame. Stopping with zero frames captured must not report a
+        // phantom "Saved as" for that empty placeholder (F3).
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        assert!(path.exists(), "the output is claimed eagerly at start");
+        let controller = controller_over(synth::clip(VideoStandard::Pal, &[[1, 2, 3]]));
+        let _ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path.clone(), emit)
+            .expect("recording attaches");
+
+        // No frames were ever pumped, so the sink never opened.
+        let error = controller
+            .stop_recording()
+            .expect_err("stopping before any frame is an error, not a save");
+
+        assert!(error.contains("before any frames"), "got: {error}");
+        assert!(
+            !path.exists(),
+            "the claimed placeholder is removed, not left as a phantom save",
+        );
+        assert_eq!(log.lock().unwrap().begins, 0, "the sink never opened");
+        assert!(
+            matches!(
+                events.lock().unwrap().last(),
+                Some(RecordingStatusEvent::Error { .. })
+            ),
+            "a zero-frame stop reports error, not stopped",
+        );
+    }
+
+    #[test]
+    fn ntsc_audio_timestamps_advance_by_each_buffers_pcm_duration() {
+        // Each NTSC audio buffer carries a constant 1602 samples (33.375 ms),
+        // which does *not* equal the 33.3667 ms frame interval. Audio time must
+        // follow the PCM actually written, not the video frame index (F5).
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller = controller_over(synth::clip(VideoStandard::Ntsc, &[[10, 20, 30]]));
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (_events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path, emit)
+            .expect("recording attaches");
+
+        run_frames(&controller, &ticket, 5);
+
+        let log = log.lock().unwrap();
+        let buffer = Duration::from_nanos(
+            VideoStandard::Ntsc.audio_samples_per_frame() as u64 * 1_000_000_000 / 48_000,
+        );
+        assert_eq!(buffer, Duration::from_nanos(33_375_000));
+        assert_ne!(
+            buffer,
+            VideoStandard::Ntsc.frame_interval(),
+            "the whole point: the audio buffer duration is not the frame interval",
+        );
+        assert!(log.audio_timestamps.len() >= 2);
+        assert_eq!(log.audio_timestamps[0], Duration::ZERO);
+        for pair in log.audio_timestamps.windows(2) {
+            assert_eq!(
+                pair[1] - pair[0],
+                buffer,
+                "each NTSC audio buffer advances by its own PCM duration",
+            );
+        }
+    }
+
+    #[test]
+    fn video_timestamps_follow_the_pinned_frame_grid() {
+        // Video time is frame index × the *pinned* standard's interval, fixed at
+        // begin, so a later frame can never retroactively rescale past times (F6).
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller = controller_over(synth::clip(VideoStandard::Pal, &[[1, 2, 3]]));
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (_events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path, emit)
+            .expect("recording attaches");
+
+        run_frames(&controller, &ticket, 4);
+
+        let log = log.lock().unwrap();
+        assert_eq!(log.video_timestamps.len(), 4);
+        for (n, at) in log.video_timestamps.iter().enumerate() {
+            assert_eq!(
+                *at,
+                VideoStandard::Pal.frame_interval() * n as u32,
+                "video frame {n} sits on the pinned PAL grid",
+            );
+        }
+    }
+
+    #[test]
+    fn switching_the_source_finalizes_the_attached_recording() {
+        // A mid-recording source change ends the recording cleanly (stopped
+        // event, complete file) rather than feeding the pinned encoder a
+        // possibly-different standard/geometry (F6).
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller = controller_over(synth::clip(VideoStandard::Pal, &[[1, 2, 3]]));
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path, emit)
+            .expect("recording attaches");
+
+        // Record one frame, then swap the source.
+        assert!(matches!(
+            controller.next_event(&ticket),
+            PreviewEvent::Frame { .. }
+        ));
+        assert_eq!(
+            controller.recording_snapshot().state,
+            RecordingLifecycle::Recording,
+        );
+        controller.set_source(Box::new(MockDvSource::from_bytes(synth::clip(
+            VideoStandard::Ntsc,
+            &[[9, 9, 9]],
+        ))));
+
+        assert_eq!(
+            controller.recording_snapshot().state,
+            RecordingLifecycle::Idle,
+            "a source change finalizes and detaches the recording",
+        );
+        assert_eq!(log.lock().unwrap().finishes, 1, "the file is closed cleanly");
+        assert!(
+            matches!(
+                events.lock().unwrap().last(),
+                Some(RecordingStatusEvent::Stopped { .. })
+            ),
+            "a source change reports a clean stop",
+        );
+    }
+
+    #[test]
+    fn a_mid_recording_standard_change_ends_the_recording_on_the_error_path() {
+        // A source that yields a PAL frame then an NTSC one (geometry changing
+        // under a still-attached recorder). The recorder pins PAL at begin and
+        // takes the error path on the mismatch rather than writing (F6).
+        use crate::dv::decoder::encode_predecoded;
+        struct ShiftingSource {
+            frames: Vec<crate::dv::DvFrame>,
+            index: usize,
+        }
+        impl crate::dv::DvSource for ShiftingSource {
+            fn next_signal(&mut self) -> crate::dv::DvSignal {
+                let i = self.index.min(self.frames.len() - 1);
+                self.index += 1;
+                crate::dv::DvSignal::Frame(self.frames[i].clone())
+            }
+        }
+        let pal = encode_predecoded(&RgbImage::solid(720, 576, [1, 2, 3]));
+        let ntsc = encode_predecoded(&RgbImage::solid(720, 480, [4, 5, 6]));
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller =
+            PreviewController::new(Box::new(MinimalDvDecoder), Box::new(MinimalDvAudioDecoder));
+        controller.set_source(Box::new(ShiftingSource {
+            frames: vec![pal, ntsc],
+            index: 0,
+        }));
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path, emit)
+            .expect("recording attaches");
+
+        // First (PAL) frame is recorded; the second (NTSC) mismatches.
+        controller.next_event(&ticket);
+        controller.next_event(&ticket);
+
+        let log = log.lock().unwrap();
+        assert_eq!(log.begins, 1, "the sink opens once, at the pinned PAL frame");
+        assert_eq!(
+            log.video_writes, 1,
+            "only the pinned-standard frame is written; the mismatch is not",
+        );
+        assert_eq!(log.finishes, 1, "the mismatched recording is finalized");
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, RecordingStatusEvent::Error { .. })),
+            "a mid-recording standard change surfaces as an error",
+        );
+        assert_eq!(
+            controller.recording_snapshot().state,
+            RecordingLifecycle::Idle,
+            "the mismatched recording detaches",
+        );
+    }
+
+    #[test]
+    fn a_stale_loops_teardown_does_not_finalize_the_successors_recording() {
+        // The race: a stale detached streaming loop (its preview stopped and
+        // restarted) must not finalize a recording attached under the *new*
+        // generation. `finalize_recording` is generation-scoped, so the stale
+        // ticket's teardown is a no-op (F1).
+        let controller = controller_over(synth::clip(VideoStandard::Pal, &[[1, 2, 3]]));
+        let stale = controller.begin().expect("first begin");
+        controller.stop();
+        let _fresh = controller.begin().expect("restart after stop");
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (_events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path, emit)
+            .expect("the successor's recording attaches under the new generation");
+
+        // The stale loop reaches its teardown and tries to finalize.
+        controller.finalize_recording(&stale);
+
+        assert_eq!(
+            controller.recording_snapshot().state,
+            RecordingLifecycle::Recording,
+            "the successor's recording must survive a stale loop's teardown",
+        );
+        assert_eq!(
+            log.lock().unwrap().finishes,
+            0,
+            "a stale loop must not finalize the new generation's recording",
+        );
     }
 }

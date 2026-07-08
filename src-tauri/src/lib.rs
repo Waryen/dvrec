@@ -121,16 +121,26 @@ fn start_recording(
     preview: tauri::State<'_, PreviewState>,
     recording: tauri::State<'_, RecordingState>,
 ) -> Result<(), String> {
+    // `resolve_output_path` claims the file eagerly (create_new), which reserves
+    // the name against the sink's lazy first-frame open. If we then fail to
+    // build or attach the sink, remove that placeholder so a failed start
+    // doesn't leave an orphaned empty file behind.
     let path = resolve_output_path(&destination_folder, &file_name)?;
-    let sink = recording.factory.create_sink()?;
-    let emit = move |event: RecordingStatusEvent| {
-        // A closed status channel just means the UI went away; the recording
-        // itself is unaffected and still finalizes on stop/teardown.
-        let _ = on_status.send(event);
-    };
-    preview
-        .controller
-        .attach_recording(sink, path, Box::new(emit))
+    let attached = (|| {
+        let sink = recording.factory.create_sink()?;
+        let emit = move |event: RecordingStatusEvent| {
+            // A closed status channel just means the UI went away; the recording
+            // itself is unaffected and still finalizes on stop/teardown.
+            let _ = on_status.send(event);
+        };
+        preview
+            .controller
+            .attach_recording(sink, path.clone(), Box::new(emit))
+    })();
+    if attached.is_err() {
+        let _ = std::fs::remove_file(&path);
+    }
+    attached
 }
 
 /// Stops the in-progress recording and finalizes the file, returning where it

@@ -203,11 +203,22 @@ fn frame_rate(standard: VideoStandard) -> (u32, u32) {
     }
 }
 
-/// Repacks top-down RGB8 into top-down BGRA for `MFVideoFormat_RGB32`.
+/// Repacks top-down RGB8 into top-down BGRA for `MFVideoFormat_RGB32`. The
+/// destination is sized once and filled through paired `chunks_exact` /
+/// `chunks_exact_mut` iterators (fixed-width, no bounds checks in the body, no
+/// per-pixel `push`), so the swap-and-pad vectorizes instead of reallocating and
+/// branching per pixel.
 fn rgb_to_bgra(image: &RgbImage) -> Vec<u8> {
-    let mut bgra = Vec::with_capacity(image.width * image.height * 4);
-    for rgb in image.pixels.chunks_exact(3) {
-        bgra.extend_from_slice(&[rgb[2], rgb[1], rgb[0], 0xFF]);
+    let mut bgra = vec![0u8; image.width * image.height * 4];
+    for (rgb, out) in image
+        .pixels
+        .chunks_exact(3)
+        .zip(bgra.chunks_exact_mut(4))
+    {
+        out[0] = rgb[2];
+        out[1] = rgb[1];
+        out[2] = rgb[0];
+        out[3] = 0xFF;
     }
     bgra
 }
