@@ -429,14 +429,17 @@ impl PreviewController {
             Some(recorder) if recorder.is_paused() => RecordingSnapshot {
                 state: RecordingLifecycle::Paused,
                 path: Some(recorder.path()),
+                recorded_ms: recorder.recorded_duration().as_millis() as u64,
             },
             Some(recorder) => RecordingSnapshot {
                 state: RecordingLifecycle::Recording,
                 path: Some(recorder.path()),
+                recorded_ms: recorder.recorded_duration().as_millis() as u64,
             },
             None => RecordingSnapshot {
                 state: RecordingLifecycle::Idle,
                 path: None,
+                recorded_ms: 0,
             },
         }
     }
