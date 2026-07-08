@@ -480,11 +480,20 @@ h1 {
   background: #e5484d;
 }
 
+.recording-pill-paused {
+  background: #f5a623;
+}
+
 .recording-dot {
   width: 0.5em;
   height: 0.5em;
   border-radius: 50%;
   background: #fff;
+}
+
+.recording-controls {
+  display: flex;
+  gap: 0.5em;
 }
 
 .recording-action {
@@ -495,6 +504,10 @@ h1 {
   font-size: 0.95em;
   font-weight: 600;
   cursor: pointer;
+}
+
+.recording-controls .recording-action {
+  flex: 1;
 }
 
 .recording-start {
@@ -508,6 +521,14 @@ h1 {
 
 .recording-stop {
   background: linear-gradient(160deg, #2a4d83, #15294a);
+}
+
+.recording-pause {
+  background: linear-gradient(160deg, #d29922, #a3720f);
+}
+
+.recording-resume {
+  background: linear-gradient(160deg, #2ea043, #1b6b2c);
 }
 
 .recording-saved {
