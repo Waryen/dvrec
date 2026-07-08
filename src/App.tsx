@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import CassettePanel from "./CassettePanel";
 import PreviewPanel from "./PreviewPanel";
 import RecordPanel from "./RecordPanel";
 import SourcePanel from "./SourcePanel";
@@ -26,7 +27,10 @@ function App() {
       <h1>dvrec</h1>
       <p>Mini DV / DV video cassette digitization</p>
       <div className="workspace">
-        <SourcePanel />
+        <div className="source-column">
+          <SourcePanel />
+          <CassettePanel />
+        </div>
         <div className="preview-column">
           <PreviewPanel />
           <TransportPanel />
