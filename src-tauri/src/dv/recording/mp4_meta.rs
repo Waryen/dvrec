@@ -219,11 +219,10 @@ fn collect_targets(file: &mut File, moov: &BoxHeader) -> Result<Vec<TimeTarget>,
 
 /// Overwrites one target's `creation_time` and `modification_time` with
 /// `epoch_seconds`, big-endian, at the target's fixed width. A version-0
-/// (32-bit) target whose value doesn't fit in `u32` is left untouched rather
-/// than truncated — unreachable for any date
-/// [`super::super::metadata::extract_recorded_datetime`] can produce (a
-/// 32-bit MP4 timestamp doesn't overflow until year 2040), but silent
-/// truncation would be a worse failure mode than a partially-unpatched file.
+/// (32-bit) target whose value doesn't fit in `u32` is an `Err` — the caller
+/// pre-checks the fit across the whole batch ([`try_patch`]), so hitting it
+/// here would be a logic error, and truncating would silently corrupt the
+/// timestamp.
 fn write_time(file: &mut File, target: &TimeTarget, epoch_seconds: u64) -> Result<(), ()> {
     file.seek(SeekFrom::Start(target.creation_time_offset))
         .map_err(|_| ())?;
@@ -232,9 +231,7 @@ fn write_time(file: &mut File, target: &TimeTarget, epoch_seconds: u64) -> Resul
         file.write_all(&bytes).map_err(|_| ())?; // creation_time
         file.write_all(&bytes).map_err(|_| ())?; // modification_time, immediately after
     } else {
-        let Ok(value) = u32::try_from(epoch_seconds) else {
-            return Ok(());
-        };
+        let value = u32::try_from(epoch_seconds).map_err(|_| ())?;
         let bytes = value.to_be_bytes();
         file.write_all(&bytes).map_err(|_| ())?;
         file.write_all(&bytes).map_err(|_| ())?;
@@ -244,18 +241,29 @@ fn write_time(file: &mut File, target: &TimeTarget, epoch_seconds: u64) -> Resul
 
 /// Patches `path`'s `mvhd`/`tkhd`/`mdhd` creation/modification times to
 /// `datetime`, converted to the MP4 epoch. A best-effort, side-effect-only
-/// operation: every failure mode — no datetime to embed, no `moov` box (e.g.
-/// [`super::FakeSink`]'s hardware-free test file, which writes only a
-/// `ftyp`), a malformed/truncated box anywhere the walk needs to go, or an
-/// I/O error reopening the file — leaves `path` exactly as it was, silently.
-/// This must never be able to turn an already-finalized, playable recording
-/// into a failed one, so it reports nothing and never panics.
+/// operation: it must never be able to turn an already-finalized, playable
+/// recording into a failed one, so it reports nothing to the caller and
+/// never panics. No datetime to embed and no `moov` box (e.g.
+/// [`super::FakeSink`]'s hardware-free `ftyp`-only test file) are expected,
+/// silent no-ops. An *abort* — the file can't be reopened, a box is
+/// malformed, or a 32-bit target can't hold the value — is logged, so a
+/// production file that unexpectedly loses its cassette datetime is
+/// diagnosable. Validation is all-or-nothing before any write; the writes
+/// themselves are fixed-width in-place overwrites, so an OS-level failure
+/// mid-batch (the one case that could leave the times inconsistent) cannot
+/// corrupt the box structure.
 pub(crate) fn patch_recorded_datetime(path: &Path, datetime: Option<RecordedDatetime>) {
     let Some(dt) = datetime else { return };
     let Some(epoch_seconds) = mp4_epoch_seconds(dt) else {
         return;
     };
-    let _ = try_patch(path, epoch_seconds);
+    if try_patch(path, epoch_seconds).is_err() {
+        eprintln!(
+            "recording: could not embed the cassette datetime into {} — \
+             the file is kept as finalized, without it",
+            path.display(),
+        );
+    }
 }
 
 fn try_patch(path: &Path, epoch_seconds: u64) -> Result<(), ()> {
@@ -272,6 +280,14 @@ fn try_patch(path: &Path, epoch_seconds: u64) -> Result<(), ()> {
     // Everything up to here is read-only; nothing is written until every
     // target in the tree has resolved cleanly.
     let targets = collect_targets(&mut file, &moov)?;
+    // All-or-nothing includes width: a value past 2040 overflows version-0
+    // boxes, and MP4 muxers mix versions freely (a 64-bit mvhd next to a
+    // 32-bit tkhd), so patching only the wide targets would stamp the file
+    // with two contradictory times. Reachable: 2-digit years 40-74 decode
+    // to 2040-2074 on a camcorder with a mis-set clock.
+    if u32::try_from(epoch_seconds).is_err() && targets.iter().any(|target| !target.is_64_bit) {
+        return Err(());
+    }
     for target in &targets {
         write_time(&mut file, target, epoch_seconds)?;
     }
@@ -555,6 +571,38 @@ mod tests {
             std::fs::read(&path).unwrap(),
             original,
             "an out-of-range version-0 target is skipped, not truncated",
+        );
+    }
+
+    #[test]
+    fn a_datetime_overflowing_a_mixed_version_file_patches_nothing() {
+        // Muxers mix widths freely (64-bit mvhd next to a 32-bit tkhd). A
+        // value only the 64-bit targets can hold must abort the whole batch —
+        // patching just the wide boxes would stamp two contradictory times.
+        let far_future = RecordedDatetime {
+            year: 2100,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+        };
+        let ftyp = make_box(b"ftyp", b"mp42\0\0\0\0mp42isom");
+        let mvhd = make_box(b"mvhd", &time_payload(true, 12345, 12345, 80));
+        let tkhd = make_box(b"tkhd", &time_payload(false, 12345, 12345, 60));
+        let mdhd = make_box(b"mdhd", &time_payload(true, 12345, 12345, 4));
+        let mdia = make_box(b"mdia", &mdhd);
+        let trak = make_box(b"trak", &[tkhd, mdia].concat());
+        let moov = make_box(b"moov", &[mvhd, trak].concat());
+        let original = [ftyp, moov].concat();
+        let (_dir, path) = write_temp(&original);
+
+        patch_recorded_datetime(&path, Some(far_future));
+
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            original,
+            "no target may be patched when any 32-bit target can't hold the value",
         );
     }
 }
