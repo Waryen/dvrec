@@ -1149,7 +1149,7 @@ mod tests {
             VideoStandard::Pal,
             [1, 2, 3],
             synth::SynthTone::SILENT,
-            Some(sample_datetime()),
+            sample_datetime(),
         )
         .as_bytes()
         .to_vec()

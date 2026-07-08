@@ -786,7 +786,7 @@ mod tests {
             VideoStandard::Pal,
             [10, 20, 30],
             synth::SynthTone::SILENT,
-            Some(synth::FIXTURE_RECORDED_DATETIME),
+            synth::FIXTURE_RECORDED_DATETIME,
         )
         .as_bytes()
         .to_vec();

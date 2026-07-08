@@ -107,24 +107,23 @@ pub fn encode_frame_with_audio(
     DvFrame::new(encode_frame_bytes(standard, color, tone))
 }
 
-/// Encodes one synthetic DV frame with a solid color, an audio tone, and —
-/// when given — the tape's recorded date/time embedded as real REC DATE /
-/// REC TIME packs (issue #11), the same packs
+/// Encodes one synthetic DV frame with a solid color, an audio tone, and the
+/// tape's recorded date/time embedded as real REC DATE / REC TIME packs
+/// (issue #11), the same packs
 /// [`crate::dv::metadata::extract_recorded_datetime`] parses back out. This
 /// is the writer half of that real parser's round-trip: the packs are
-/// planted at genuine SUBCODE/VAUX offsets, not a synthetic stand-in.
-/// `None` leaves the SUBCODE/VAUX area zeroed, so extraction reports no
-/// datetime, as an untimestamped tape does.
+/// planted at genuine SUBCODE/VAUX offsets, not a synthetic stand-in. For a
+/// frame with no recorded datetime at all — the SUBCODE/VAUX area left
+/// zeroed, so extraction reports no datetime, as an untimestamped tape does
+/// — call [`encode_frame_with_audio`] directly instead.
 pub fn encode_frame_with_datetime(
     standard: VideoStandard,
     color: [u8; 3],
     tone: SynthTone,
-    datetime: Option<RecordedDatetime>,
+    datetime: RecordedDatetime,
 ) -> DvFrame {
     let mut bytes = encode_frame_bytes(standard, color, tone);
-    if let Some(dt) = datetime {
-        write_recorded_datetime(&mut bytes, dt);
-    }
+    write_recorded_datetime(&mut bytes, datetime);
     DvFrame::new(bytes)
 }
 
@@ -221,7 +220,7 @@ pub fn fixture_clip() -> Vec<u8> {
                     freq_hz,
                     amplitude: FIXTURE_TONE_AMPLITUDE,
                 },
-                Some(FIXTURE_RECORDED_DATETIME),
+                FIXTURE_RECORDED_DATETIME,
             )
             .as_bytes()
             .to_vec()
@@ -360,7 +359,7 @@ mod tests {
             VideoStandard::Pal,
             [1, 2, 3],
             SynthTone::SILENT,
-            Some(FIXTURE_RECORDED_DATETIME),
+            FIXTURE_RECORDED_DATETIME,
         );
 
         assert_eq!(
@@ -371,8 +370,7 @@ mod tests {
 
     #[test]
     fn a_frame_encoded_without_a_datetime_carries_no_recorded_datetime() {
-        let frame =
-            encode_frame_with_datetime(VideoStandard::Pal, [1, 2, 3], SynthTone::SILENT, None);
+        let frame = encode_frame_with_audio(VideoStandard::Pal, [1, 2, 3], SynthTone::SILENT);
 
         assert_eq!(crate::dv::metadata::extract_recorded_datetime(&frame), None);
     }
@@ -387,7 +385,7 @@ mod tests {
             VideoStandard::Pal,
             [9, 8, 7],
             tone,
-            Some(FIXTURE_RECORDED_DATETIME),
+            FIXTURE_RECORDED_DATETIME,
         );
 
         assert_eq!(&frame.as_bytes()[PAYLOAD_COLOR_RANGE], &[9, 8, 7]);
