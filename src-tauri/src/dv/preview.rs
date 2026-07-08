@@ -121,9 +121,12 @@ pub struct PreviewController {
     recording: Arc<Mutex<Option<Recorder>>>,
     /// The cassette's recorded date/time (issue #11), read from the most
     /// recent frame that carried valid REC DATE/REC TIME packs. On its own
-    /// lock for the same reason as `recording`: it is written from inside
-    /// `next_event` and read by the `cassette_metadata` IPC command, and the
-    /// two must not contend on the pipeline lock's decode work.
+    /// lock so the `cassette_metadata` IPC command never contends on the
+    /// pipeline lock's decode work. Every write *and* reset happens while the
+    /// pipeline lock is held (this lock is a leaf, taken momentarily inside
+    /// it) — that ordering is what makes a source swap's reset final: a
+    /// streamer that already decoded a frame from the old source stashes and
+    /// releases before `set_source` clears, never after.
     recorded_datetime: Arc<Mutex<Option<RecordedDatetime>>>,
 }
 
@@ -159,10 +162,18 @@ impl PreviewController {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .ok()?;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        *self
-            .recorded_datetime
-            .lock()
-            .expect("recorded datetime lock poisoned") = None;
+        // The reset happens under the pipeline lock, *after* the generation
+        // bump: a stale streamer still inside `next_event` either stashes
+        // before this clear (wiped here) or re-checks ownership under the
+        // lock and skips (its ticket is now stale). Without the lock, its
+        // stash could land after this clear and leak into the new session.
+        {
+            let _pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
+            *self
+                .recorded_datetime
+                .lock()
+                .expect("recorded datetime lock poisoned") = None;
+        }
         Some(PreviewTicket { generation })
     }
 
@@ -204,13 +215,16 @@ impl PreviewController {
         {
             let mut pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
             pipeline.source = Some(source);
+            // A new source may carry a different tape (or none) — the old
+            // source's recorded datetime (issue #11) must not carry over.
+            // Cleared in the same critical section as the swap: a streamer
+            // that already decoded an old-source frame stashes under this
+            // same lock, so its stash can only land *before* this clear.
+            *self
+                .recorded_datetime
+                .lock()
+                .expect("recorded datetime lock poisoned") = None;
         }
-        // A new source may carry a different tape (or none) — the old
-        // source's recorded datetime (issue #11) must not carry over.
-        *self
-            .recorded_datetime
-            .lock()
-            .expect("recorded datetime lock poisoned") = None;
     }
 
     /// Empties the source slot (the active source disappeared) and stops the
@@ -276,6 +290,20 @@ impl PreviewController {
                         .or_else(|| VideoStandard::of_frame(&frame))
                         .unwrap_or(VideoStandard::Pal);
                     let datetime = extract_recorded_datetime(&frame);
+                    // Only a frame that actually carries valid packs updates
+                    // the snapshot (issue #11) — a frame without them (most
+                    // tapes) leaves the last-seen value in place, so it
+                    // survives dropouts and frames whose packs simply weren't
+                    // repeated. Stashed under the pipeline lock with a fresh
+                    // ownership check, so it serializes with the resets in
+                    // `begin`/`set_source` — a stale streamer's stash can
+                    // never land after (and survive) a reset.
+                    if datetime.is_some() && self.owns(ticket) {
+                        *self
+                            .recorded_datetime
+                            .lock()
+                            .expect("recorded datetime lock poisoned") = datetime;
+                    }
                     Some((image, audio, standard, datetime))
                 }
             }
@@ -283,16 +311,6 @@ impl PreviewController {
         let Some((image, audio, standard, datetime)) = decoded else {
             return PreviewEvent::NoSignal;
         };
-        // Only a frame that actually carries valid packs updates the
-        // snapshot (issue #11) — a frame without them (most tapes) leaves
-        // the last-seen value in place, so it survives dropouts and frames
-        // whose packs simply weren't repeated.
-        if let Some(dt) = datetime {
-            *self
-                .recorded_datetime
-                .lock()
-                .expect("recorded datetime lock poisoned") = Some(dt);
-        }
         let jpeg = encode_jpeg(&image);
         // Tee the same decoded frame into the recording sink (ADR-0004): one
         // decode feeds both preview and recording. A write failure detaches the
@@ -303,7 +321,7 @@ impl PreviewController {
             let mut recording = self.recording.lock().expect("recording lock poisoned");
             let broke = recording
                 .as_mut()
-                .is_some_and(|recorder| recorder.write(&image, &audio, standard).is_break());
+                .is_some_and(|recorder| recorder.write(&image, &audio, standard, datetime).is_break());
             if broke {
                 recording.take()
             } else {
@@ -345,13 +363,18 @@ impl PreviewController {
         if recording.is_some() {
             return Err("a recording is already in progress".into());
         }
-        // Hand the recorder a live clone of the shared handle (issue #11), not
-        // a snapshot of its current value: `next_event` keeps writing into
-        // this same `Arc<Mutex<_>>` for the rest of the session, so a
-        // datetime first detected *after* this attach (the tape's packs are
-        // not guaranteed to land on the very first frame) still reaches
-        // `Recorder::finish`.
-        let mut recorder = Recorder::new(sink, path, emit, Arc::clone(&self.recorded_datetime));
+        // Seed the recorder with the datetime already detected this session
+        // (issue #11): the tape position where the captured footage *starts*.
+        // If none is known yet (packs are not guaranteed before the first
+        // written frame), the tee latches the first frame that carries them —
+        // see `Recorder::write`. Deliberately not a live handle: the value
+        // must not drift toward the *end* of the footage as later frames
+        // update the session snapshot.
+        let initial_datetime = *self
+            .recorded_datetime
+            .lock()
+            .expect("recorded datetime lock poisoned");
+        let mut recorder = Recorder::new(sink, path, emit, initial_datetime);
         recorder.announce();
         *recording = Some(recorder);
         Ok(())
