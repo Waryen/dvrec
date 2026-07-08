@@ -74,7 +74,7 @@ impl SynthTone {
     };
 }
 
-const SEQUENCE_BYTES: usize = DIF_BLOCKS_PER_SEQUENCE * DIF_BLOCK_BYTES;
+pub(crate) const SEQUENCE_BYTES: usize = DIF_BLOCKS_PER_SEQUENCE * DIF_BLOCK_BYTES;
 
 /// One all-zero frame of the standard's size with a DIF header block (ID +
 /// DSF flag) opening every sequence, ready for a payload in sequence 0.

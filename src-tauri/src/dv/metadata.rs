@@ -30,7 +30,7 @@
 //! that, or a decoded value outside its valid range, invalidates the whole
 //! pack instance rather than being trusted as data.
 
-use super::synth::{DIF_BLOCK_BYTES, DIF_BLOCKS_PER_SEQUENCE};
+use super::synth::{DIF_BLOCK_BYTES, SEQUENCE_BYTES};
 use super::{DvFrame, VideoStandard};
 
 /// The original recording date/time a camcorder embedded on the tape,
@@ -51,8 +51,6 @@ pub struct RecordedDatetime {
 
 const REC_DATE_PACK_HEADER: u8 = 0x62;
 const REC_TIME_PACK_HEADER: u8 = 0x63;
-
-const SEQUENCE_BYTES: usize = DIF_BLOCKS_PER_SEQUENCE * DIF_BLOCK_BYTES;
 
 /// Block numbers (within a sequence) carrying SUBCODE / VAUX data.
 const SUBCODE_BLOCKS: [usize; 2] = [1, 2];
