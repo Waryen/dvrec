@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import TransportPanel from "./TransportPanel";
 
@@ -115,4 +115,37 @@ describe("Transport panel", () => {
       await screen.findByText(/no DV source selected/),
     ).toBeInTheDocument();
   });
+
+  it("reflects a backend-driven deck change (e.g. a recording pausing the tape)", async () => {
+    // The deck starts playing; then a recording pause freezes the tape on the
+    // backend without any click here. The poll must pick that up and show it.
+    vi.useFakeTimers();
+    try {
+      let deckState: TransportStateValue = "playing";
+      invokeMock.mockImplementation(() => Promise.resolve(deckState));
+
+      render(<TransportPanel />);
+      await act(async () => {}); // flush the mount read
+      expect(screen.getByText("Playing")).toBeInTheDocument();
+
+      // Recording pauses → the backend freezes the tape.
+      deckState = "paused";
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+
+      expect(screen.getByText("Paused")).toBeInTheDocument();
+      // Paused → the primary button offers Play again.
+      expect(screen.getByRole("button", { name: "Play" })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
+
+type TransportStateValue =
+  | "playing"
+  | "paused"
+  | "stopped"
+  | "fastForwarding"
+  | "rewinding";

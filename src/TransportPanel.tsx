@@ -8,6 +8,12 @@ import { invoke } from "@tauri-apps/api/core";
 /// that make no sense in it (rewind while rewinding, stop while stopped, and
 /// everything until a source is selected). On mount it reads the current state
 /// so it opens in sync with the deck.
+///
+/// The deck can also change without a click here: pausing a recording freezes
+/// the tape and resuming rolls it again (issue #9), driven from the Recording
+/// panel. So the backend state is the authority — a modest poll re-reads it, so
+/// a deck the recording paused (or a source selected after mount) is reflected
+/// here rather than showing a stale "Playing".
 
 type TransportState =
   | "playing"
@@ -35,6 +41,19 @@ function TransportPanel() {
     invoke<TransportState | null>("transport_state")
       .then(setState)
       .catch((e) => setError(String(e)));
+  }, []);
+
+  // Keep the readout in sync with backend-driven deck changes (a recording
+  // pausing/resuming the tape, or a source selected after mount). A polling
+  // failure is left silent so it never clobbers a real command error or the
+  // rendered state.
+  useEffect(() => {
+    const id = setInterval(() => {
+      invoke<TransportState | null>("transport_state")
+        .then(setState)
+        .catch(() => {});
+    }, 1000);
+    return () => clearInterval(id);
   }, []);
 
   async function send(command: TransportCommand) {
