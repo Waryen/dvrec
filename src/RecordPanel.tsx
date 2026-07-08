@@ -2,10 +2,11 @@ import { useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 
-/// Record to MP4 (issue #8) with pause/resume (issue #9): pick a destination
-/// folder and a file name, then start/stop/pause/resume encoding the captured
-/// stream to `<folder>/<name>.mp4`. Start opens a status `Channel`; the panel
-/// only actually flips to REC/PAUSED when the backend reports so, and a
+/// Record to MP4 (issue #8) with pause/resume (issue #9) and a live duration
+/// counter (issue #10): pick a destination folder and a file name, then
+/// start/stop/pause/resume encoding the captured stream to
+/// `<folder>/<name>.mp4`. Start opens a status `Channel`; the panel only
+/// actually flips to REC/PAUSED when the backend reports so, and a
 /// `stopped`/`error` event (own Stop or backend-side teardown, e.g. the
 /// preview stream ending) returns the panel to idle. On mount it reads
 /// `recording_state` so it opens in sync with an already-running record.
@@ -13,9 +14,13 @@ import { open } from "@tauri-apps/plugin-dialog";
 /// The backend snapshot (`recording_state`) is the authority on liveness, not
 /// the panel's local flag: on a failed Stop/Pause/Resume we re-sync from it
 /// (the backend may have already finalized, so its call rejects), and while
-/// active (recording or paused) we poll it, so a dead or absent status
-/// channel — e.g. a panel remounted mid-recording, which has no channel —
-/// can never leave the pill stuck on REC or PAUSED.
+/// active (recording or paused) we poll it on a tight interval, so a dead or
+/// absent status channel — e.g. a panel remounted mid-recording, which has no
+/// channel — can never leave the pill stuck on REC or PAUSED. That same poll
+/// carries `recordedMs`, the actual recorded duration excluding paused time
+/// (it is derived backend-side from the frame count, which does not advance
+/// while paused — see `Recorder::recorded_duration`), which drives the
+/// `HH:MM:SS` counter next to the pill.
 
 type RecordingStatus = "idle" | "recording" | "paused";
 
@@ -28,6 +33,19 @@ type RecordingStatusEvent =
 interface RecordingSnapshot {
   state: RecordingStatus;
   path: string | null;
+  recordedMs: number;
+}
+
+/// Formats a recorded duration for the counter: milliseconds rounded down to
+/// whole seconds, as `HH:MM:SS`. Hours are zero-padded to at least two digits
+/// but grow beyond that for a recording past 99 hours, rather than wrapping.
+export function formatDuration(ms: number): string {
+  const totalSeconds = Math.floor(ms / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const pad = (value: number) => value.toString().padStart(2, "0");
+  return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
 }
 
 function RecordPanel() {
@@ -37,6 +55,10 @@ function RecordPanel() {
   const [status, setStatus] = useState<RecordingStatus>("idle");
   const [savedPath, setSavedPath] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The recorded duration so far (issue #10), driven entirely by the backend
+  // snapshot's `recordedMs` — never computed locally — so it inherits the
+  // snapshot's pause/resume correctness for free.
+  const [recordedMs, setRecordedMs] = useState(0);
   // Identifies the current recording session. The backend binds each
   // start_recording to its own status channel that can emit a trailing event
   // after a stop; handlers capture the session they were opened for and ignore
@@ -47,23 +69,33 @@ function RecordPanel() {
 
   useEffect(() => {
     invoke<RecordingSnapshot>("recording_state")
-      .then((snapshot) => setStatus(snapshot.state))
+      .then((snapshot) => {
+        setStatus(snapshot.state);
+        // So a panel remounted mid-recording shows the right elapsed time
+        // immediately, not just after the first poll.
+        setRecordedMs(snapshot.recordedMs ?? 0);
+      })
       .catch((e) => setError(String(e)));
   }, []);
 
   // While active (recording or paused), poll the authoritative snapshot on a
-  // modest interval, so a dead/absent status channel (e.g. a panel remounted
+  // tight interval, so a dead/absent status channel (e.g. a panel remounted
   // mid-recording) can't leave the pill stuck: discovering the backend idle
   // returns to READY, and a poll otherwise stays in sync with recording vs.
-  // paused. No saved-path is claimed here — a poll that finds idle knows no
-  // path.
+  // paused. The same poll drives the duration counter from `recordedMs` — 500ms
+  // keeps the counter feeling live while still serving the re-sync role the
+  // interval already had. No saved-path is claimed here — a poll that finds
+  // idle knows no path.
   useEffect(() => {
     if (!isActive) return;
     const id = setInterval(() => {
       invoke<RecordingSnapshot>("recording_state")
-        .then((snapshot) => setStatus(snapshot.state))
+        .then((snapshot) => {
+          setStatus(snapshot.state);
+          setRecordedMs(snapshot.recordedMs ?? 0);
+        })
         .catch(() => {});
-    }, 2000);
+    }, 500);
     return () => clearInterval(id);
   }, [isActive]);
 
@@ -105,6 +137,9 @@ function RecordPanel() {
       if (current()) handleStatus(event);
     };
     setSavedPath(null);
+    // A new recording starts at zero, regardless of what the previous
+    // session's counter last showed.
+    setRecordedMs(0);
     try {
       await invoke("start_recording", {
         destinationFolder,
@@ -266,6 +301,11 @@ function RecordPanel() {
           )}
           {status === "idle" && (
             <span className="recording-pill">READY</span>
+          )}
+          {(status === "recording" || status === "paused") && (
+            <span className="recording-duration" aria-label="Recording duration">
+              {formatDuration(recordedMs)}
+            </span>
           )}
         </header>
         {status === "idle" && (
