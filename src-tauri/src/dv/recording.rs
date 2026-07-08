@@ -495,6 +495,10 @@ mod tests {
         begun_path: Option<PathBuf>,
         video_timestamps: Vec<Duration>,
         audio_timestamps: Vec<Duration>,
+        /// Top-left pixel of every video frame actually written, so a test can
+        /// tell *which* footage landed in the file (used to prove no tape frame
+        /// is skipped across a pause/resume seam).
+        video_colors: Vec<[u8; 3]>,
     }
 
     /// A test double for [`RecordingSink`] that both records its calls *and*
@@ -537,13 +541,15 @@ mod tests {
             Ok(())
         }
 
-        fn write_video(&mut self, _image: &RgbImage, timestamp: Duration) -> Result<(), String> {
+        fn write_video(&mut self, image: &RgbImage, timestamp: Duration) -> Result<(), String> {
             if self.fail_on_write {
                 return Err("simulated encoder failure".to_string());
             }
             let mut log = self.log.lock().unwrap();
             log.video_writes += 1;
             log.video_timestamps.push(timestamp);
+            log.video_colors
+                .push([image.pixels[0], image.pixels[1], image.pixels[2]]);
             Ok(())
         }
 
@@ -916,6 +922,81 @@ mod tests {
                 Some(RecordingStatusEvent::Stopped { .. })
             ),
             "a paused recording still tears down to a clean stop, not silent loss",
+        );
+    }
+
+    #[test]
+    fn pausing_the_recording_freezes_the_tape_and_resume_skips_no_footage() {
+        // Issue #9 follow-up: pausing the recording must also freeze the tape
+        // deck, so footage does not roll past unrecorded. Uses a clip of five
+        // distinct frames so the *content* recorded across the pause is
+        // observable: if the deck kept rolling while paused, the read head
+        // would advance past frames 2–3 and resume would record later footage
+        // (here it would loop back to frames 0–1). Freezing the deck holds the
+        // position, so the four recorded frames are the four consecutive tape
+        // frames with nothing skipped.
+        use crate::dv::TransportState;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller = controller_over(synth::clip(
+            VideoStandard::Pal,
+            &[[20, 20, 20], [70, 70, 70], [120, 120, 120], [170, 170, 170], [220, 220, 220]],
+        ));
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (_events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path, emit)
+            .expect("recording attaches");
+
+        // A running recording plays the tape.
+        assert_eq!(controller.transport_state(), Some(TransportState::Playing));
+
+        // Record the first two frames.
+        controller.next_event(&ticket);
+        controller.next_event(&ticket);
+
+        controller.pause_recording().expect("pauses a running recording");
+        assert_eq!(
+            controller.transport_state(),
+            Some(TransportState::Paused),
+            "pausing the recording freezes the tape deck",
+        );
+
+        // Frames pumped while paused: the deck is frozen (re-showing the same
+        // still) and the recorder skips them, so the read head does not advance.
+        controller.next_event(&ticket);
+        controller.next_event(&ticket);
+        controller.next_event(&ticket);
+
+        controller.resume_recording().expect("resumes a paused recording");
+        assert_eq!(
+            controller.transport_state(),
+            Some(TransportState::Playing),
+            "resuming the recording rolls the tape again",
+        );
+
+        // Record two more frames, then stop.
+        controller.next_event(&ticket);
+        controller.next_event(&ticket);
+        controller.stop_recording().expect("stops cleanly");
+
+        let log = log.lock().unwrap();
+        assert_eq!(log.video_colors.len(), 4, "only the four unpaused frames are recorded");
+        // The frames after the pause are the tape's *next* footage, not a
+        // rewound/looped repeat — had the deck rolled on while paused, frames
+        // 2 and 3 here would equal frames 0 and 1 (the clip looping back).
+        assert_ne!(
+            log.video_colors[2], log.video_colors[0],
+            "the frame after resume is fresh footage, not skipped-past-and-looped",
+        );
+        assert_ne!(log.video_colors[3], log.video_colors[1]);
+        let distinct: std::collections::HashSet<_> = log.video_colors.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            4,
+            "all four recorded frames are consecutive, distinct tape footage: {:?}",
+            log.video_colors,
         );
     }
 

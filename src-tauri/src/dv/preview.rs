@@ -354,34 +354,56 @@ impl PreviewController {
     /// Pauses the in-progress recording (issue #9): the tee keeps consuming
     /// frames from the pipeline but they are written to nothing, so paused
     /// wall-clock time never lands in the output file (see the [`Recorder`]
-    /// doc for why that alone is a correct pause). Mirrors the locking
-    /// discipline of [`PreviewController::stop_recording`]: takes the
-    /// recording lock, mutates and emits under it, and never touches the
-    /// pipeline lock while holding it.
+    /// doc for why that alone is a correct pause).
+    ///
+    /// It also **freezes the tape deck** (`TransportCommand::Pause`): if the
+    /// tape kept rolling while the recording was paused, the footage playing
+    /// through the paused stretch would be skipped past and lost from the file.
+    /// Freezing the deck holds the read position at the pause point, so
+    /// resuming continues from exactly the same footage with nothing missed.
+    ///
+    /// Mirrors the locking discipline of [`PreviewController::stop_recording`]:
+    /// the recorder is mutated and its status emitted under the recording lock,
+    /// which is released *before* the transport command is issued (that takes
+    /// the pipeline lock) — the two locks are never held at once.
     pub fn pause_recording(&self) -> Result<(), String> {
-        let mut recording = self.recording.lock().expect("recording lock poisoned");
-        let Some(recorder) = recording.as_mut() else {
-            return Err("no recording is in progress".into());
-        };
-        if recorder.is_paused() {
-            return Err("recording is already paused".into());
+        {
+            let mut recording = self.recording.lock().expect("recording lock poisoned");
+            let Some(recorder) = recording.as_mut() else {
+                return Err("no recording is in progress".into());
+            };
+            if recorder.is_paused() {
+                return Err("recording is already paused".into());
+            }
+            recorder.pause();
         }
-        recorder.pause();
+        // Freeze the tape so it does not roll on past footage that would never
+        // be recorded. `transport` is a no-op when no source is selected, but a
+        // running recording always has one.
+        let _ = self.transport(TransportCommand::Pause);
         Ok(())
     }
 
     /// Resumes a paused recording (issue #9), re-announcing `Recording` on the
-    /// status channel — there is no distinct "resumed" event. Same locking
-    /// discipline as [`PreviewController::pause_recording`].
+    /// status channel — there is no distinct "resumed" event — and **rolls the
+    /// tape again** (`TransportCommand::Play`), the counterpart to the deck
+    /// freeze [`PreviewController::pause_recording`] applied. The deck resumes
+    /// from where it was frozen, so capture continues into the same footage
+    /// with no gap. Same locking discipline as `pause_recording`: the recorder
+    /// is mutated under the recording lock, released before the transport
+    /// command takes the pipeline lock.
     pub fn resume_recording(&self) -> Result<(), String> {
-        let mut recording = self.recording.lock().expect("recording lock poisoned");
-        let Some(recorder) = recording.as_mut() else {
-            return Err("no recording is in progress".into());
-        };
-        if !recorder.is_paused() {
-            return Err("recording is not paused".into());
+        {
+            let mut recording = self.recording.lock().expect("recording lock poisoned");
+            let Some(recorder) = recording.as_mut() else {
+                return Err("no recording is in progress".into());
+            };
+            if !recorder.is_paused() {
+                return Err("recording is not paused".into());
+            }
+            recorder.resume();
         }
-        recorder.resume();
+        let _ = self.transport(TransportCommand::Play);
         Ok(())
     }
 
