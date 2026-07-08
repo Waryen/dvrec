@@ -49,29 +49,55 @@ export function formatRecordedDatetime(dt: RecordedDatetime): string {
   return `${pad(dt.day)} ${month} ${dt.year} · ${pad(dt.hour)}:${pad(dt.minute)}`;
 }
 
+function sameDatetime(a: RecordedDatetime, b: RecordedDatetime): boolean {
+  return (
+    a.year === b.year &&
+    a.month === b.month &&
+    a.day === b.day &&
+    a.hour === b.hour &&
+    a.minute === b.minute &&
+    a.second === b.second
+  );
+}
+
 function CassettePanel() {
   // null both before any value has been seen and whenever it is unknown
   // (unread, reset by the backend, or a failed poll) — the row has no
   // "stale but maybe still true" state to preserve.
   const [datetime, setDatetime] = useState<RecordedDatetime | null>(null);
 
-  useEffect(() => {
-    invoke<RecordedDatetime | null>("cassette_metadata")
-      .then(setDatetime)
-      .catch(() => setDatetime(null));
-  }, []);
-
   // Keep polling for the panel's lifetime: the value can appear partway
   // through a preview (once a frame with valid rec-date/rec-time packs has
   // streamed by) and resets to null on a new preview session or a source
-  // change, so a single mount-time read would go stale.
+  // change, so a single mount-time read would go stale. Each response is
+  // gated on being the *latest issued* request — a slow, stale poll (or its
+  // rejection-driven null) must not overwrite a newer answer — and on the
+  // effect still being live, so nothing lands after unmount.
   useEffect(() => {
-    const id = setInterval(() => {
+    let live = true;
+    let issued = 0;
+    const poll = () => {
+      const request = ++issued;
       invoke<RecordedDatetime | null>("cassette_metadata")
-        .then(setDatetime)
-        .catch(() => setDatetime(null));
-    }, 1000);
-    return () => clearInterval(id);
+        .then((value) => applyIfCurrent(request, value))
+        .catch(() => applyIfCurrent(request, null));
+    };
+    const applyIfCurrent = (request: number, value: RecordedDatetime | null) => {
+      if (!live || request !== issued) {
+        return;
+      }
+      // Preserve object identity when nothing changed, so the 1 Hz poll
+      // doesn't force a re-render every second of the app's lifetime.
+      setDatetime((prev) =>
+        prev !== null && value !== null && sameDatetime(prev, value) ? prev : value,
+      );
+    };
+    poll();
+    const id = setInterval(poll, 1000);
+    return () => {
+      live = false;
+      clearInterval(id);
+    };
   }, []);
 
   return (

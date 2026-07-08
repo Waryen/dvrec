@@ -171,4 +171,41 @@ describe("Cassette panel", () => {
 
     expect(await screen.findByText("Unavailable")).toBeInTheDocument();
   });
+
+  it("ignores a stale slow response that resolves after a newer poll", async () => {
+    vi.useFakeTimers();
+    try {
+      // The mount-time read stalls; the first interval poll answers with a
+      // real value; then the stalled read finally resolves null. The panel
+      // must keep the newer value — a stale response may not overwrite it.
+      let resolveStale: (value: unknown) => void = () => {};
+      const detected = {
+        year: 2003,
+        month: 7,
+        day: 14,
+        hour: 21,
+        minute: 30,
+        second: 0,
+      };
+      invokeMock
+        .mockImplementationOnce(
+          () => new Promise((resolve) => (resolveStale = resolve)),
+        )
+        .mockResolvedValue(detected);
+
+      render(<CassettePanel />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000); // interval poll delivers `detected`
+      });
+      expect(screen.getByText("14 JUL 2003 · 21:30")).toBeInTheDocument();
+
+      await act(async () => {
+        resolveStale(null); // the stalled mount read answers late
+      });
+
+      expect(screen.getByText("14 JUL 2003 · 21:30")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
