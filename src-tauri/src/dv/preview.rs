@@ -344,7 +344,12 @@ impl PreviewController {
     /// it requires an active source and a running preview — otherwise there are
     /// no frames to record, and we refuse with a message the UI can show rather
     /// than opening a file that never fills. Refuses a second concurrent
-    /// recording. On success the sink is armed and `recording` status emitted.
+    /// recording. On success the sink is armed, `recording` status emitted, and
+    /// the tape **rolled** (`TransportCommand::Play`, issue #33): recording a
+    /// tape is a single action, so the deck plays without a separate transport
+    /// press. A source that ignores transport commands (today: the real
+    /// Firewire source, #32) records exactly as before — the coupling is
+    /// best-effort, never a gate.
     pub fn attach_recording(
         &self,
         sink: Box<dyn RecordingSink>,
@@ -360,24 +365,30 @@ impl PreviewController {
                 return Err("no DV source selected — scan for sources and select one".into());
             }
         }
-        let mut recording = self.recording.lock().expect("recording lock poisoned");
-        if recording.is_some() {
-            return Err("a recording is already in progress".into());
+        {
+            let mut recording = self.recording.lock().expect("recording lock poisoned");
+            if recording.is_some() {
+                return Err("a recording is already in progress".into());
+            }
+            // Seed the recorder with the datetime already detected this session
+            // (issue #11): the tape position where the captured footage *starts*.
+            // If none is known yet (packs are not guaranteed before the first
+            // written frame), the tee latches the first frame that carries them —
+            // see `Recorder::write`. Deliberately not a live handle: the value
+            // must not drift toward the *end* of the footage as later frames
+            // update the session snapshot.
+            let initial_datetime = *self
+                .recorded_datetime
+                .lock()
+                .expect("recorded datetime lock poisoned");
+            let mut recorder = Recorder::new(sink, path, emit, initial_datetime);
+            recorder.announce();
+            *recording = Some(recorder);
         }
-        // Seed the recorder with the datetime already detected this session
-        // (issue #11): the tape position where the captured footage *starts*.
-        // If none is known yet (packs are not guaranteed before the first
-        // written frame), the tee latches the first frame that carries them —
-        // see `Recorder::write`. Deliberately not a live handle: the value
-        // must not drift toward the *end* of the footage as later frames
-        // update the session snapshot.
-        let initial_datetime = *self
-            .recorded_datetime
-            .lock()
-            .expect("recorded datetime lock poisoned");
-        let mut recorder = Recorder::new(sink, path, emit, initial_datetime);
-        recorder.announce();
-        *recording = Some(recorder);
+        // Roll the tape (issue #33). Issued with the recording lock released —
+        // `transport` takes the pipeline lock, and the two are never held at
+        // once (same discipline as `pause_recording`/`resume_recording`).
+        let _ = self.transport(TransportCommand::Play);
         Ok(())
     }
 
@@ -387,6 +398,18 @@ impl PreviewController {
     /// error is surfaced to the caller and on the status channel). The sink is
     /// finalized *outside* the recording lock so a slow mux finalize does not
     /// stall the preview or the IPC commands.
+    ///
+    /// It also **stops the tape** (`TransportCommand::Stop`, issue #33), so the
+    /// deck doesn't keep rolling after the file is finalized — even when the
+    /// user started playback manually before recording: one predictable rule,
+    /// no hidden state about who started the tape. The Stop is issued before
+    /// the (possibly slow) finalize, so the tape halts promptly; the recorder
+    /// is already detached, so no extra footage can land in the file either
+    /// way. A rejected stop (nothing recording) leaves the transport alone, and
+    /// so do the *implicit* teardowns that finalize via `finalize_attached`
+    /// (preview stop, source swap, source loss) — there the recording ends as
+    /// a side effect of an action with its own transport expectations, not by
+    /// the user pressing Stop in the RECORDING panel.
     pub fn stop_recording(&self) -> Result<RecordingOutcome, String> {
         let recorder = self
             .recording
@@ -394,7 +417,10 @@ impl PreviewController {
             .expect("recording lock poisoned")
             .take();
         match recorder {
-            Some(recorder) => recorder.finish().map(|path| RecordingOutcome { path }),
+            Some(recorder) => {
+                let _ = self.transport(TransportCommand::Stop);
+                recorder.finish().map(|path| RecordingOutcome { path })
+            }
             None => Err("no recording is in progress".into()),
         }
     }
