@@ -62,9 +62,10 @@ mod mp4_meta;
 ///
 /// `begin` is called once, lazily, when the first frame to record arrives — the
 /// frame's geometry and video standard (fixing the encoder's frame size and
-/// rate) are only known then, and pre-decoded envelopes (the Firewire spike)
-/// carry a geometry no raw-DV standard predicts, so the sink reads it off the
-/// image. Timestamps are wall-clock offsets from the first frame: video from the
+/// rate) are only known then, and the standard is classified off the *decoded*
+/// image (`VideoStandard::of_image`) rather than assumed from the raw frame's
+/// byte length, so the sink stays correct even for a decoder that fell back to
+/// a default geometry. Timestamps are wall-clock offsets from the first frame: video from the
 /// frame index × the pinned standard's interval, audio from the cumulative PCM
 /// actually written (samples ÷ sample rate), so the two clocks stay exact
 /// independently rather than sharing the video grid (which would drift on NTSC,
@@ -1676,8 +1677,9 @@ mod tests {
     fn a_mid_recording_standard_change_ends_the_recording_on_the_error_path() {
         // A source that yields a PAL frame then an NTSC one (geometry changing
         // under a still-attached recorder). The recorder pins PAL at begin and
-        // takes the error path on the mismatch rather than writing (F6).
-        use crate::dv::decoder::encode_predecoded;
+        // takes the error path on the mismatch rather than writing (F6). Raw
+        // synthetic frames of each standard exercise the same decoded-geometry
+        // pinning `VideoStandard::of_image` drives (see `preview.rs`).
         struct ShiftingSource {
             frames: Vec<crate::dv::DvFrame>,
             index: usize,
@@ -1689,8 +1691,8 @@ mod tests {
                 crate::dv::DvSignal::Frame(self.frames[i].clone())
             }
         }
-        let pal = encode_predecoded(&RgbImage::solid(720, 576, [1, 2, 3]));
-        let ntsc = encode_predecoded(&RgbImage::solid(720, 480, [4, 5, 6]));
+        let pal = synth::encode_frame(VideoStandard::Pal, [1, 2, 3]);
+        let ntsc = synth::encode_frame(VideoStandard::Ntsc, [4, 5, 6]);
 
         let dir = tempfile::tempdir().expect("temp dir");
         let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");

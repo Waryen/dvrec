@@ -17,8 +17,9 @@
 //! Each grabbed sample is one complete raw DV frame (144 000 bytes PAL,
 //! 120 000 bytes NTSC), wrapped in a [`DvFrame`] exactly as the `DvSource`
 //! port's contract requires (ADR-0002) — decoding is the next stage's job
-//! (`DvDecoder` / `DvAudioDecoder`), not this adapter's, retiring the issue #2
-//! spike's in-graph, pre-decoded detour (ADR-0008). The grabber buffers the
+//! (`DvDecoder` / `DvAudioDecoder`), not this adapter's (ADR-0008 retired an
+//! earlier detour where this adapter decoded in-graph and emitted ready
+//! pixels instead). The grabber buffers the
 //! most recent sample and `next_signal` polls it at the preview's pace,
 //! reporting [`DvSignal::NoSignal`] while the graph has no frame to offer
 //! (tape-lock delay after start, no tape, dropout) — the preview keeps
