@@ -22,7 +22,7 @@ use super::recording::{
     Recorder, RecordingLifecycle, RecordingOutcome, RecordingSink, RecordingSnapshot,
     RecordingStatusEmit,
 };
-use super::{DvDecoder, DvSignal, DvSource, TransportCommand, TransportState, VideoStandard};
+use super::{DvDecoder, DvSignal, DvSource, TransportCommand, TransportError, TransportState, VideoStandard};
 
 /// Encodes a decoded frame as JPEG bytes for the preview stream.
 pub fn encode_jpeg(image: &RgbImage) -> Vec<u8> {
@@ -244,14 +244,19 @@ impl PreviewController {
     }
 
     /// Drives the active source's tape transport (issue #7) and returns the
-    /// resulting state, or `None` when no source is selected. Transport works
-    /// whether or not the preview is streaming — it acts on the source, which
-    /// lives in the pipeline from the moment it is selected.
-    pub fn transport(&self, command: TransportCommand) -> Option<TransportState> {
+    /// resulting state, or `None` when no source is selected. A source that
+    /// cannot deliver the command reports why (issue #32) — the state readout
+    /// then stays on what the source actually reports rather than what the
+    /// press assumed. Transport works whether or not the preview is streaming
+    /// — it acts on the source, which lives in the pipeline from the moment
+    /// it is selected.
+    pub fn transport(
+        &self,
+        command: TransportCommand,
+    ) -> Option<Result<TransportState, TransportError>> {
         let mut pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
         let source = pipeline.source.as_mut()?;
-        source.transport(command);
-        Some(source.transport_state())
+        Some(source.transport(command).map(|()| source.transport_state()))
     }
 
     /// The active source's current transport state, or `None` when no source
@@ -347,8 +352,8 @@ impl PreviewController {
     /// recording. On success the sink is armed, `recording` status emitted, and
     /// the tape **rolled** (`TransportCommand::Play`, issue #33): recording a
     /// tape is a single action, so the deck plays without a separate transport
-    /// press. A source that ignores transport commands (today: the real
-    /// Firewire source, #32) records exactly as before — the coupling is
+    /// press. A source that rejects the roll (no controllable transport, or a
+    /// deck refusal — issue #32) records exactly as before: the coupling is
     /// best-effort, never a gate.
     pub fn attach_recording(
         &self,
@@ -787,10 +792,35 @@ mod tests {
         );
         assert_eq!(
             controller.transport(TransportCommand::Pause),
-            Some(TransportState::Paused),
+            Some(Ok(TransportState::Paused)),
             "a command returns the source's resulting state",
         );
         assert_eq!(controller.transport_state(), Some(TransportState::Paused));
+    }
+
+    #[test]
+    fn surfaces_a_transport_rejection_instead_of_a_state() {
+        // A source that streams but cannot drive a tape — the port's default
+        // rejection (issue #32).
+        struct TransportlessSource;
+        impl DvSource for TransportlessSource {
+            fn next_signal(&mut self) -> DvSignal {
+                DvSignal::NoSignal
+            }
+        }
+        let controller = new_controller();
+        controller.set_source(Box::new(TransportlessSource));
+
+        assert_eq!(
+            controller.transport(TransportCommand::Play),
+            Some(Err(TransportError::Unsupported)),
+            "a command the mechanism never sees must surface as an error",
+        );
+        assert_eq!(
+            controller.transport_state(),
+            Some(TransportState::Stopped),
+            "the readout stays on the source's reported state, not the press's assumption",
+        );
     }
 
     #[test]

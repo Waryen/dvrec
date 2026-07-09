@@ -182,17 +182,19 @@ fn resume_recording(preview: tauri::State<'_, PreviewState>) -> Result<(), Strin
 
 /// Drives the active source's tape transport — play, pause, stop, fast-forward,
 /// rewind (issue #7) — and returns the resulting transport state so the UI can
-/// reflect it. Errors when no source is selected. Works independently of
-/// preview: the command acts on the selected source, streaming or not.
+/// reflect it. Errors when no source is selected, and when the source cannot
+/// deliver the command to the deck (issue #32) — a press the tape never sees
+/// must fail loudly, not read as "Playing". Works independently of preview:
+/// the command acts on the selected source, streaming or not.
 #[tauri::command]
 fn transport_command(
     command: TransportCommand,
     state: tauri::State<'_, PreviewState>,
 ) -> Result<TransportState, String> {
-    state
-        .controller
-        .transport(command)
-        .ok_or_else(|| "no DV source selected — scan for sources and select one".into())
+    match state.controller.transport(command) {
+        None => Err("no DV source selected — scan for sources and select one".into()),
+        Some(result) => result.map_err(|error| error.to_string()),
+    }
 }
 
 /// Reports the active source's current transport state (`None` when no source
