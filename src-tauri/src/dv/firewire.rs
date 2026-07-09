@@ -1,29 +1,28 @@
 //! Real Firewire (IEEE 1394) DV capture through a native DirectShow graph
-//! (ADR-0001), compiled in by `--features firewire-source`. This is the issue
-//! #2 spike adapter: deliberately crude, end-to-end — enumerate the AV/C
-//! camcorder that `msdv.sys` exposes, run a capture graph, and hand live
-//! frames to the preview pipeline.
+//! (ADR-0001), compiled in by `--features firewire-source`. Enumerates the
+//! AV/C camcorder that `msdv.sys` exposes, runs a capture graph, and hands
+//! raw DV frames to the decode/preview pipeline.
 //!
 //! ## Graph
 //!
 //! The camcorder appears as a video-input capture filter whose output pin
-//! emits interleaved DV25. `RenderStream`'s intelligent connect grows that
-//! into
+//! emits interleaved DV25. The grabber demands that raw stream directly —
+//! `MEDIATYPE_Interleaved` / `MEDIASUBTYPE_dvsd` — so intelligent connect has
+//! nothing to decode and never pulls in the DV Splitter or DV Video Decoder:
 //!
 //! ```text
-//! DV device ─▶ DV Splitter ─▶ DV Video Decoder ─▶ SampleGrabber(RGB24) ─▶ Null Renderer
+//! DV device ─▶ SampleGrabber(dvsd) ─▶ Null Renderer
 //! ```
 //!
-//! so Windows' own DV codec (qdv.dll) does the decode in-graph. The grabber
-//! buffers the most recent decoded frame and `next_signal` polls it at the
-//! preview's pace, reporting [`DvSignal::NoSignal`] while the graph has no
-//! frame to offer (tape-lock delay after start, no tape, dropout) — the
-//! preview keeps polling and recovers when frames flow (ADR-0006). Because
-//! decode happens in-graph, frames leave this adapter *pre-decoded*, wrapped
-//! in the [`super::decoder::PREDECODED_MAGIC`] envelope — a documented spike
-//! detour from ADR-0002's raw-DV emission, retired once a real in-Rust DV
-//! decoder lands (raw DV is still required later for recording and cassette
-//! metadata).
+//! Each grabbed sample is one complete raw DV frame (144 000 bytes PAL,
+//! 120 000 bytes NTSC), wrapped in a [`DvFrame`] exactly as the `DvSource`
+//! port's contract requires (ADR-0002) — decoding is the next stage's job
+//! (`DvDecoder` / `DvAudioDecoder`), not this adapter's, retiring the issue #2
+//! spike's in-graph, pre-decoded detour (ADR-0008). The grabber buffers the
+//! most recent sample and `next_signal` polls it at the preview's pace,
+//! reporting [`DvSignal::NoSignal`] while the graph has no frame to offer
+//! (tape-lock delay after start, no tape, dropout) — the preview keeps
+//! polling and recovers when frames flow (ADR-0006).
 //!
 //! ## Threading
 //!
@@ -55,17 +54,15 @@ use windows::Win32::Media::DirectShow::{
 };
 use windows::Win32::Media::MediaFoundation::{
     CLSID_CaptureGraphBuilder2, CLSID_FilterGraph, CLSID_SystemDeviceEnum,
-    CLSID_VideoInputDeviceCategory, FORMAT_VideoInfo, MEDIATYPE_Video, AM_MEDIA_TYPE,
-    MEDIASUBTYPE_RGB24, VIDEOINFOHEADER,
+    CLSID_VideoInputDeviceCategory, MEDIATYPE_Interleaved, AM_MEDIA_TYPE,
 };
 use windows::Win32::System::Com::StructuredStorage::IPropertyBag;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, IEnumMoniker, IMoniker, CLSCTX_INPROC_SERVER,
+    CoCreateInstance, CoInitializeEx, IEnumMoniker, IMoniker, CLSCTX_INPROC_SERVER,
     COINIT_MULTITHREADED,
 };
 
-use super::decoder::{encode_predecoded, RgbImage};
-use super::{DvFrame, DvSignal, DvSource, DvSourceInfo};
+use super::{DvFrame, DvSignal, DvSource, DvSourceInfo, NTSC_FRAME_BYTES, PAL_FRAME_BYTES};
 
 // The SampleGrabber / Null Renderer pair lives in qedit.dll, which the
 // Windows SDK metadata (and therefore windows-rs) does not describe, so their
@@ -74,6 +71,17 @@ use super::{DvFrame, DvSignal, DvSource, DvSourceInfo};
 // that the crate already exports.
 const CLSID_SAMPLE_GRABBER: GUID = GUID::from_u128(0xc1f400a0_3f08_11d3_9f0b_006008039e37);
 const CLSID_NULL_RENDERER: GUID = GUID::from_u128(0xc1f400a4_3f08_11d3_9f0b_006008039e37);
+
+/// DirectShow's DV subtype — `MAKEFOURCC('d','v','s','d')` — is what a real
+/// camcorder's capture filter actually connects as. windows-rs 0.58's
+/// `MediaFoundation` module exports two neighbors that are *not* this and
+/// must not be substituted: `MEDIASUBTYPE_DVSD` (uppercase FourCC, a
+/// different GUID: `0x44535644...`) and `MFVideoFormat_DVSD` (Media
+/// Foundation's own tag, not a DirectShow `AM_MEDIA_TYPE` subtype, even
+/// though it happens to carry this same numeric value) — so this one is
+/// declared by hand rather than reusing either.
+#[allow(non_upper_case_globals)]
+const MEDIASUBTYPE_dvsd: GUID = GUID::from_u128(0x64737664_0000_0010_8000_00aa00389b71);
 
 /// `msdv.sys` publishes the camcorder under the AV/C bus enumerator, so its
 /// device path starts with this prefix — the discriminator that separates DV
@@ -195,7 +203,7 @@ impl FirewireDvSource {
 }
 
 impl DvSource for FirewireDvSource {
-    /// Fetches the graph's latest decoded frame, or reports signal loss while
+    /// Fetches the graph's latest raw DV frame, or reports signal loss while
     /// the graph has none to offer (tape-lock delay after start, no tape,
     /// dropout). The preview polls at frame cadence and recovers as soon as
     /// frames flow again — no blocking wait here, so stop/select stay
@@ -295,10 +303,6 @@ struct GraphSource {
     _graph: IGraphBuilder,
     control: IMediaControl,
     grabber: ISampleGrabber,
-    width: usize,
-    height: usize,
-    /// DIB rows are bottom-up when the connected format's `biHeight` > 0.
-    bottom_up: bool,
 }
 
 impl GraphSource {
@@ -319,11 +323,14 @@ impl GraphSource {
             graph.AddFilter(&grabber_filter, windows::core::w!("Sample grabber"))?;
             let grabber: ISampleGrabber = grabber_filter.cast()?;
 
-            // Demanding RGB24 video here is what makes intelligent connect
-            // pull the DV Splitter + DV Video Decoder into the graph.
+            // Demanding the raw interleaved DV subtype here is what keeps
+            // intelligent connect from pulling the DV Splitter and DV Video
+            // Decoder into the graph: with nothing downstream that needs
+            // decoded video, SampleGrabber connects straight to the device's
+            // raw output pin instead.
             let mut wanted = AM_MEDIA_TYPE::default();
-            wanted.majortype = MEDIATYPE_Video;
-            wanted.subtype = MEDIASUBTYPE_RGB24;
+            wanted.majortype = MEDIATYPE_Interleaved;
+            wanted.subtype = MEDIASUBTYPE_dvsd;
             grabber.SetMediaType(&wanted).ok()?;
             grabber.SetOneShot(BOOL(0)).ok()?;
             grabber.SetBufferSamples(BOOL(1)).ok()?;
@@ -334,13 +341,11 @@ impl GraphSource {
 
             builder.RenderStream(
                 None,
-                &MEDIATYPE_Video,
+                &MEDIATYPE_Interleaved,
                 &device,
                 &grabber_filter,
                 &null_renderer,
             )?;
-
-            let (width, height, bottom_up) = Self::connected_geometry(&grabber)?;
 
             let control: IMediaControl = graph.cast()?;
             control.Run()?;
@@ -349,9 +354,6 @@ impl GraphSource {
                 _graph: graph,
                 control,
                 grabber,
-                width,
-                height,
-                bottom_up,
             })
         }
     }
@@ -371,91 +373,37 @@ impl GraphSource {
         ))
     }
 
-    /// Reads the frame geometry off the grabber's connected media type.
-    unsafe fn connected_geometry(
-        grabber: &ISampleGrabber,
-    ) -> windows::core::Result<(usize, usize, bool)> {
-        let mut media_type = AM_MEDIA_TYPE::default();
-        grabber.GetConnectedMediaType(&mut media_type).ok()?;
-        let geometry = if media_type.formattype == FORMAT_VideoInfo
-            && media_type.cbFormat as usize >= std::mem::size_of::<VIDEOINFOHEADER>()
-            && !media_type.pbFormat.is_null()
-        {
-            let header = &*(media_type.pbFormat as *const VIDEOINFOHEADER);
-            let width = header.bmiHeader.biWidth;
-            let height = header.bmiHeader.biHeight;
-            // A zero dimension would flow into a 0×0 frame the JPEG encoder
-            // rejects, panicking the preview thread — refuse it here instead.
-            if width <= 0 || height == 0 {
-                Err(windows::core::Error::new(
-                    windows::Win32::Foundation::E_FAIL,
-                    "grabber connected with a degenerate frame geometry",
-                ))
-            } else {
-                Ok((width as usize, height.unsigned_abs() as usize, height > 0))
-            }
-        } else {
-            Err(windows::core::Error::new(
-                windows::Win32::Foundation::E_FAIL,
-                "grabber connected with a non-VIDEOINFOHEADER format",
-            ))
-        };
-        if !media_type.pbFormat.is_null() {
-            CoTaskMemFree(Some(media_type.pbFormat as *const c_void));
-        }
-        geometry
-    }
-
-    /// Fetches the grabber's latest decoded frame, or reports signal loss
-    /// when it has none to offer. `GetCurrentBuffer` fails with
-    /// VFW_E_WRONG_STATE until the first sample lands (msdv takes a moment to
-    /// lock onto the tape after the graph starts) — that stretch, and any
-    /// transient probe/fill hiccup, is a `NoSignal` tick the caller polls
-    /// through at frame cadence, not the end of the stream.
+    /// Fetches the grabber's latest raw DV frame, or reports signal loss when
+    /// it has none to offer. `GetCurrentBuffer` fails with VFW_E_WRONG_STATE
+    /// until the first sample lands (msdv takes a moment to lock onto the
+    /// tape after the graph starts) — that stretch, and any transient
+    /// probe/fill hiccup, is a `NoSignal` tick the caller polls through at
+    /// frame cadence, not the end of the stream. A complete raw DV frame is
+    /// exactly `PAL_FRAME_BYTES` or `NTSC_FRAME_BYTES`; any other size
+    /// (partial buffer, unexpected format) is `NoSignal` too — there is no
+    /// partial-frame case worth assembling here.
     fn next_signal(&mut self) -> DvSignal {
-        let expected = self.width * self.height * 3;
         let mut size: i32 = 0;
         let probed = unsafe {
             self.grabber
                 .GetCurrentBuffer(&mut size, std::ptr::null_mut())
         };
-        if probed.is_ok() && size as usize >= expected {
-            let mut dib = vec![0u8; size as usize];
-            let filled = unsafe {
-                self.grabber
-                    .GetCurrentBuffer(&mut size, dib.as_mut_ptr() as *mut c_void)
-            };
-            if filled.is_ok() {
-                return DvSignal::Frame(self.to_frame(&dib[..expected]));
-            }
+        let frame_len = size as usize;
+        let is_frame =
+            probed.is_ok() && (frame_len == PAL_FRAME_BYTES || frame_len == NTSC_FRAME_BYTES);
+        if !is_frame {
+            return DvSignal::NoSignal;
         }
-        DvSignal::NoSignal
-    }
-
-    /// Converts the grabber's bottom-up BGR DIB into the pipeline's top-down
-    /// RGB, then wraps it in the pre-decoded envelope.
-    fn to_frame(&self, dib: &[u8]) -> DvFrame {
-        let row_bytes = self.width * 3;
-        let mut pixels = vec![0u8; row_bytes * self.height];
-        for row in 0..self.height {
-            let source_row = if self.bottom_up {
-                self.height - 1 - row
-            } else {
-                row
-            };
-            let source = &dib[source_row * row_bytes..][..row_bytes];
-            let target = &mut pixels[row * row_bytes..][..row_bytes];
-            for (bgr, rgb) in source.chunks_exact(3).zip(target.chunks_exact_mut(3)) {
-                rgb[0] = bgr[2];
-                rgb[1] = bgr[1];
-                rgb[2] = bgr[0];
-            }
+        let mut dv = vec![0u8; frame_len];
+        let filled = unsafe {
+            self.grabber
+                .GetCurrentBuffer(&mut size, dv.as_mut_ptr() as *mut c_void)
+        };
+        if filled.is_ok() {
+            DvSignal::Frame(DvFrame::new(dv))
+        } else {
+            DvSignal::NoSignal
         }
-        encode_predecoded(&RgbImage {
-            width: self.width,
-            height: self.height,
-            pixels,
-        })
     }
 }
 
