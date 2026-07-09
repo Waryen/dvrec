@@ -196,8 +196,52 @@ impl DvAudioDecoder for DifDvAudioDecoder {
             return silence();
         }
 
-        silence() // placeholder: PCM extraction lands in the next commit.
+        match as_pack.quant {
+            QUANT_16BIT_LINEAR => AudioFrame {
+                samples: decode_16bit(bytes, standard, &params, as_pack.sample_count),
+            },
+            _ => silence(), // 12-bit nonlinear lands in the next commit.
+        }
     }
+}
+
+/// Decodes one frame's worth of 16-bit-linear audio: every audio DIF block's
+/// 72-byte payload is 36 big-endian `i16` samples, unshuffled per the module
+/// doc into a flat interleaved-stereo buffer of `sample_count` sample-frames.
+/// A sample-slot at or beyond `sample_count` (this frame's actual audio,
+/// which may be shorter than the shuffle table's full span) is left silent.
+fn decode_16bit(
+    bytes: &[u8],
+    standard: VideoStandard,
+    params: &StandardAudioParams,
+    sample_count: usize,
+) -> Vec<i16> {
+    let mut samples = vec![0i16; sample_count * AUDIO_CHANNELS];
+    let valid_bytes = sample_count * AUDIO_CHANNELS * 2; // the `of` bound below is stated in bytes, matching the wire format's own accounting.
+
+    for seq in 0..standard.dif_sequences() {
+        let seq_start = seq * SEQUENCE_BYTES;
+        for (j, &block_pos) in AUDIO_BLOCK_POSITIONS.iter().enumerate() {
+            let block_start = seq_start + block_pos * DIF_BLOCK_BYTES;
+            let Some(block) = bytes.get(block_start..block_start + DIF_BLOCK_BYTES) else {
+                continue;
+            };
+            let data = &block[AUDIO_DATA_OFFSET..];
+            for (k, d) in (0..AUDIO_DATA_BYTES).step_by(2).enumerate() {
+                let slot = params.shuffle[seq][j] as usize + k * params.audio_stride;
+                if slot * 2 >= valid_bytes {
+                    continue;
+                }
+                let sample = i16::from_be_bytes([data[d], data[d + 1]]);
+                samples[slot] = if sample == i16::MIN {
+                    0 // DV's invalid/error-sample marker (wire value 0x8000).
+                } else {
+                    sample
+                };
+            }
+        }
+    }
+    samples
 }
 
 /// Scans every audio DIF block in the frame for the first structurally valid
@@ -298,5 +342,84 @@ mod tests {
         let audio = DifDvAudioDecoder.decode(&frame);
 
         assert!(audio.is_silent());
+    }
+
+    /// ffmpeg (IEC 61834 reference encoder) fixtures, decoded per-frame
+    /// against ffmpeg's own decode as the oracle (`generate-reference.sh`).
+    mod reference_fixtures {
+        use super::*;
+
+        const PAL_48K_DV: &[u8] = include_bytes!("../../fixtures/reference-pal-tone1k-48k.dv");
+        const PAL_48K_PCM: &[u8] = include_bytes!("../../fixtures/reference-pal-tone1k-48k.pcm");
+        const NTSC_48K_DV: &[u8] = include_bytes!("../../fixtures/reference-ntsc-tone1k-48k.dv");
+        const NTSC_48K_PCM: &[u8] = include_bytes!("../../fixtures/reference-ntsc-tone1k-48k.pcm");
+        const PAL_RED_DV: &[u8] = include_bytes!("../../fixtures/reference-pal-red.dv");
+
+        /// Reads an oracle .pcm (interleaved stereo s16 little-endian) into
+        /// `i16` samples.
+        fn read_pcm_i16(bytes: &[u8]) -> Vec<i16> {
+            bytes
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                .collect()
+        }
+
+        fn frames_of(clip: &[u8], frame_bytes: usize) -> impl Iterator<Item = DvFrame> + '_ {
+            clip.chunks_exact(frame_bytes).map(|f| DvFrame::new(f.to_vec()))
+        }
+
+        #[test]
+        fn pal_48k_16bit_matches_ffmpegs_decode_sample_exactly_per_frame() {
+            let oracle = read_pcm_i16(PAL_48K_PCM);
+            let oracle_frames: Vec<&[i16]> = oracle.chunks_exact(1920 * AUDIO_CHANNELS).collect();
+            let frames: Vec<DvFrame> = frames_of(PAL_48K_DV, PAL_FRAME_BYTES).collect();
+
+            assert_eq!(frames.len(), 4, "the PAL 48k fixture is 4 frames");
+            assert_eq!(oracle_frames.len(), 4);
+
+            for (n, (frame, expected)) in frames.iter().zip(oracle_frames.iter()).enumerate() {
+                let audio = DifDvAudioDecoder.decode(frame);
+                assert_eq!(audio.frame_count(), 1920, "frame {n}");
+                assert_eq!(&audio.samples, expected, "frame {n} must match ffmpeg's decode exactly");
+                assert!(!audio.is_silent(), "frame {n} carries an audible 1 kHz tone");
+            }
+        }
+
+        #[test]
+        fn ntsc_48k_16bit_matches_ffmpegs_decode_with_its_own_variable_per_frame_counts() {
+            let oracle = read_pcm_i16(NTSC_48K_PCM);
+            let frames: Vec<DvFrame> = frames_of(NTSC_48K_DV, NTSC_FRAME_BYTES).collect();
+            assert_eq!(frames.len(), 4, "the NTSC 48k fixture is 4 frames");
+
+            let mut decoded = Vec::new();
+            for (n, frame) in frames.iter().enumerate() {
+                let audio = DifDvAudioDecoder.decode(frame);
+                assert!(
+                    (1580..=1620).contains(&audio.frame_count()),
+                    "frame {n} sample count {} must be near NTSC's nominal rate",
+                    audio.frame_count(),
+                );
+                decoded.extend_from_slice(&audio.samples);
+            }
+
+            assert_eq!(
+                decoded.len(),
+                6406 * AUDIO_CHANNELS,
+                "the 4 decoded frames' variable counts must sum to the oracle's total",
+            );
+            assert_eq!(decoded, oracle, "concatenated per-frame decodes must match the oracle exactly");
+        }
+
+        #[test]
+        fn a_solid_color_fixture_still_decodes_its_shared_1khz_tone() {
+            // Every solid-color reference fixture carries the same 1 kHz tone
+            // as the tone1k fixtures, independent of the video content.
+            let frame = DvFrame::new(PAL_RED_DV.to_vec());
+
+            let audio = DifDvAudioDecoder.decode(&frame);
+
+            assert_eq!(audio.frame_count(), 1920);
+            assert!(!audio.is_silent(), "audio decoding must not depend on video content");
+        }
     }
 }
