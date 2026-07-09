@@ -1,7 +1,8 @@
 # Raw DV capture from Firewire; video and audio decoded from DIF blocks in Rust
 
 Issue #2's spike let Windows' own DV codec (qdv.dll) decode in-graph, so the Firewire adapter
-emits *pre-decoded* RGB frames wrapped in [`PREDECODED_MAGIC`](../../src-tauri/src/dv/decoder.rs)
+emits *pre-decoded* RGB frames wrapped in `PREDECODED_MAGIC` (formerly in `dv/decoder.rs`; this
+change removes it)
 — a deliberate, documented detour from [ADR-0002](0002-dvsource-port-emits-raw-dv-frames.md)'s
 raw-DV contract, and the reason [ADR-0007](0007-preview-audio-pcm-over-ipc-web-audio.md)'s audio
 decoder stayed a synthetic-fixture reader rather than a real one. Issue #27 ("Approach B, full
