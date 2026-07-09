@@ -9,11 +9,12 @@ import { invoke } from "@tauri-apps/api/core";
 /// everything until a source is selected). On mount it reads the current state
 /// so it opens in sync with the deck.
 ///
-/// The deck can also change without a click here: pausing a recording freezes
-/// the tape and resuming rolls it again (issue #9), driven from the Recording
-/// panel. So the backend state is the authority — a modest poll re-reads it, so
-/// a deck the recording paused (or a source selected after mount) is reflected
-/// here rather than showing a stale "Playing".
+/// The deck can also change without a click here: the Recording panel drives
+/// the tape through the whole recording lifecycle — starting a recording rolls
+/// it, pausing freezes it, resuming rolls it again, stopping halts it (issues
+/// #9 and #33). So the backend state is the authority — a modest poll re-reads
+/// it, so a deck the recording moved (or a source selected after mount) is
+/// reflected here rather than showing a stale state.
 
 type TransportState =
   | "playing"

@@ -1246,6 +1246,142 @@ mod tests {
     }
 
     #[test]
+    fn starting_a_recording_plays_a_stopped_tape() {
+        // Issue #33: recording a tape is a single action — Start recording
+        // rolls the deck itself, instead of recording dead air from a stopped
+        // tape until the user notices they also had to press Play.
+        use crate::dv::{TransportCommand, TransportState};
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller = controller_over(synth::clip(VideoStandard::Pal, &[[10, 20, 30]]));
+        controller.transport(TransportCommand::Stop);
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (_events, emit) = collector();
+
+        controller
+            .attach_recording(FakeSink::new(&log), path, emit)
+            .expect("recording attaches");
+
+        assert_eq!(
+            controller.transport_state(),
+            Some(TransportState::Playing),
+            "starting a recording must roll the tape itself",
+        );
+        // The rolling tape immediately feeds the recording: the next poll
+        // yields real footage into the file, not a stopped deck's NoSignal.
+        assert!(matches!(
+            controller.next_event(&ticket),
+            PreviewEvent::Frame { .. }
+        ));
+        assert_eq!(log.lock().unwrap().video_writes, 1);
+    }
+
+    #[test]
+    fn stopping_a_recording_stops_the_tape_even_when_playback_was_started_manually() {
+        // Issue #33's stop-scope decision: Stop recording *always* halts the
+        // deck — one predictable rule, no hidden state about who started the
+        // tape. The mock deck starts out Playing, standing in for the user
+        // having pressed Play manually before recording.
+        use crate::dv::TransportState;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller = controller_over(synth::clip(VideoStandard::Pal, &[[10, 20, 30]]));
+        assert_eq!(
+            controller.transport_state(),
+            Some(TransportState::Playing),
+            "precondition: the tape is already rolling before the recording starts",
+        );
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (_events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path, emit)
+            .expect("recording attaches");
+        controller.next_event(&ticket);
+
+        controller.stop_recording().expect("stops cleanly");
+
+        assert_eq!(
+            controller.transport_state(),
+            Some(TransportState::Stopped),
+            "stopping the recording must stop the tape, not leave it rolling",
+        );
+        assert_eq!(log.lock().unwrap().finishes, 1, "the file still finalizes");
+    }
+
+    #[test]
+    fn stopping_when_idle_leaves_the_tape_transport_alone() {
+        // The coupling fires only when a recording actually ends: a rejected
+        // stop (nothing recording) must not halt a tape the user is playing
+        // for preview.
+        use crate::dv::TransportState;
+        let controller = controller_over(synth::clip(VideoStandard::Pal, &[[1, 2, 3]]));
+        assert_eq!(controller.transport_state(), Some(TransportState::Playing));
+
+        controller
+            .stop_recording()
+            .expect_err("stopping with nothing recording must error");
+
+        assert_eq!(
+            controller.transport_state(),
+            Some(TransportState::Playing),
+            "a rejected stop must not touch the transport",
+        );
+    }
+
+    /// A source that emits frames but ignores transport commands entirely —
+    /// it keeps the [`DvSource`] trait's default no-op `transport` and
+    /// `Stopped`-pinned `transport_state`, the shape of the real Firewire
+    /// source today (#32).
+    struct DeafTransportSource(MockDvSource);
+
+    impl crate::dv::DvSource for DeafTransportSource {
+        fn next_signal(&mut self) -> crate::dv::DvSignal {
+            self.0.next_signal()
+        }
+    }
+
+    #[test]
+    fn recording_still_works_on_a_source_that_ignores_transport_commands() {
+        // Issue #33: the transport coupling fires on every recording, but a
+        // source that drops the commands (the real Firewire adapter, #32)
+        // must record exactly as before — the coupling is best-effort, never
+        // a gate.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller =
+            PreviewController::new(Box::new(MinimalDvDecoder), Box::new(MinimalDvAudioDecoder));
+        controller.set_source(Box::new(DeafTransportSource(MockDvSource::from_bytes(
+            synth::clip(VideoStandard::Pal, &[[10, 20, 30], [40, 50, 60]]),
+        ))));
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (events, emit) = collector();
+
+        controller
+            .attach_recording(FakeSink::new(&log), path.clone(), emit)
+            .expect("recording attaches even though the Play command is dropped");
+        controller.next_event(&ticket);
+        controller.next_event(&ticket);
+        controller
+            .stop_recording()
+            .expect("stops cleanly even though the Stop command is dropped");
+
+        let log = log.lock().unwrap();
+        assert_eq!(log.video_writes, 2, "frames still land in the file");
+        assert_eq!(log.finishes, 1, "the file still finalizes");
+        assert!(path.exists(), "a real file lands at the chosen path");
+        assert!(
+            matches!(
+                events.lock().unwrap().last(),
+                Some(RecordingStatusEvent::Stopped { .. })
+            ),
+            "the recording lifecycle completes despite the deaf transport",
+        );
+    }
+
+    #[test]
     fn pausing_when_idle_is_a_clear_error() {
         let controller = controller_over(synth::clip(VideoStandard::Pal, &[[1, 2, 3]]));
 
