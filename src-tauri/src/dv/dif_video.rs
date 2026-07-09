@@ -170,10 +170,11 @@ const ZIGZAG_8X8: [u8; 64] = [
 
 /// The DV-specific "248" zigzag scan for field-interleaved (`dct_mode == 1`)
 /// blocks: unlike the standard's own description, ffmpeg's version
-/// interleaves the two fields' coefficients into one 64-slot array, so that
-/// after descrambling, natural rows 0/2/4/6 hold one field's 4×8 DCT
-/// coefficients and rows 1/3/5/7 the other's ([`idct_248`] un-interleaves
-/// them again before the actual inverse transform).
+/// interleaves the two fields' coefficients into one 64-slot array. The
+/// natural row pairs this produces (0/1, 2/3, 4/5, 6/7) are *not* each
+/// field's own 4×8 DCT coefficients sitting side by side — [`idct_248`]
+/// spells out the row-pair sum/difference butterfly actually needed to
+/// recover them.
 const ZIGZAG_248: [u8; 64] = [
     0, 8, 1, 9, 16, 24, 2, 10, 17, 25, 32, 40, 48, 56, 33, 41, 18, 26, 3, 11, 4, 12, 19, 27, 34, 42,
     49, 57, 50, 58, 35, 43, 20, 28, 5, 13, 6, 14, 21, 29, 36, 44, 51, 59, 52, 60, 37, 45, 22, 30, 7,
@@ -671,12 +672,14 @@ fn coefficient_norm(_n: usize, i: usize) -> f64 {
 }
 
 /// Separable 2D inverse DCT-III of a `w`(horizontal)×`h`(vertical) block of
-/// natural-order (row-major) coefficients, rounded and clamped to `u8`.
-fn idct2d(coeffs: &[i32], w: usize, h: usize) -> Vec<u8> {
+/// natural-order (row-major) coefficients, scaled by `output_scale` (1.0 for
+/// a standalone orthonormal transform; [`idct_248`] needs an extra
+/// `1/sqrt(2)` — see its doc comment), rounded and clamped to `u8`.
+fn idct2d(coeffs: &[i32], w: usize, h: usize, output_scale: f64) -> Vec<u8> {
     let cos_w = cosine_table(w);
     let cos_h = cosine_table(h);
     let scale_h = (2.0 / h as f64).sqrt();
-    let scale_w = (2.0 / w as f64).sqrt();
+    let scale_w = (2.0 / w as f64).sqrt() * output_scale;
 
     let mut interm = vec![0f64; w * h]; // [y*w + u]: inverse over v only.
     for u in 0..w {
@@ -709,30 +712,50 @@ fn idct2d(coeffs: &[i32], w: usize, h: usize) -> Vec<u8> {
 }
 
 fn idct_8x8(coeffs: &[i32; 64]) -> [u8; 64] {
-    idct2d(coeffs, 8, 8).try_into().unwrap_or_else(|_| unreachable!("8x8 IDCT always returns 64 samples"))
+    idct2d(coeffs, 8, 8, 1.0).try_into().unwrap_or_else(|_| unreachable!("8x8 IDCT always returns 64 samples"))
 }
 
-/// The field-interleaved "248" IDCT: un-interleaves [`ZIGZAG_248`]'s natural
-/// layout back into 2 fields' 4×8 coefficient blocks (rows 0/2/4/6 and
-/// 1/3/5/7), inverse-transforms each independently, then re-interleaves the
-/// spatial output back onto its own field's rows — reconstructing the
-/// interlaced macroblock exactly as the encoder split it.
+/// The field-interleaved "248" IDCT. `coeffs` is *not* two independently-
+/// transformable 4×8 field blocks sitting at natural rows 0/2/4/6 and
+/// 1/3/5/7 — that would skip the row-pair butterfly ffmpeg's own
+/// `ff_simple_idct248_put` (`libavcodec/simple_idct.c`) performs first: for
+/// each of the 4 natural row pairs `(2k, 2k+1)`, it takes their elementwise
+/// *sum* and *difference* (not the raw rows) as the two 4×8 coefficient sets
+/// to inverse-transform, then writes the sum-transform's output to the even
+/// spatial rows and the difference-transform's to the odd ones. Reading the
+/// natural rows directly (this function's previous, buggy form) silently
+/// drops all the cross-field information the sum/difference carries;
+/// wherever the two fields actually agree that information is ~0 and the bug
+/// is invisible, which is exactly why progressive/no-motion content decoded
+/// fine while real interlaced motion — where the fields differ — produced
+/// this module's characteristic localized block garble (issue #29).
+///
+/// The raw elementwise sum/difference is *not* an orthonormal basis change
+/// (unlike a properly normalized `(a+b)/sqrt(2)`, `(a-b)/sqrt(2)` Hadamard
+/// pair) — ffmpeg's own `ff_simple_idct248_put` comment flags this
+/// ("the butterfly must be multiplied by 0.5 * sqrt(2.0)"), and it fixes it
+/// up inside its fixed-point scaling constants (`C_SHIFT`). This function
+/// applies that same `1/sqrt(2)` correction explicitly via `idct2d`'s
+/// `output_scale`, confirmed empirically against ffmpeg's own decode: without
+/// it, every 248 block comes out a factor of `sqrt(2)` too bright.
 fn idct_248(coeffs: &[i32; 64]) -> [u8; 64] {
-    let mut field_a = [0i32; 32];
-    let mut field_b = [0i32; 32];
+    let mut sum_rows = [0i32; 32];
+    let mut diff_rows = [0i32; 32];
     for k in 0..4 {
         for c in 0..8 {
-            field_a[k * 8 + c] = coeffs[(2 * k) * 8 + c];
-            field_b[k * 8 + c] = coeffs[(2 * k + 1) * 8 + c];
+            let a = coeffs[(2 * k) * 8 + c];
+            let b = coeffs[(2 * k + 1) * 8 + c];
+            sum_rows[k * 8 + c] = a + b;
+            diff_rows[k * 8 + c] = a - b;
         }
     }
-    let out_a = idct2d(&field_a, 8, 4);
-    let out_b = idct2d(&field_b, 8, 4);
+    let out_sum = idct2d(&sum_rows, 8, 4, std::f64::consts::FRAC_1_SQRT_2);
+    let out_diff = idct2d(&diff_rows, 8, 4, std::f64::consts::FRAC_1_SQRT_2);
     let mut out = [0u8; 64];
     for k in 0..4 {
         for c in 0..8 {
-            out[(2 * k) * 8 + c] = out_a[k * 8 + c];
-            out[(2 * k + 1) * 8 + c] = out_b[k * 8 + c];
+            out[(2 * k) * 8 + c] = out_sum[k * 8 + c];
+            out[(2 * k + 1) * 8 + c] = out_diff[k * 8 + c];
         }
     }
     out
@@ -1240,6 +1263,55 @@ mod tests {
             let frame = DvFrame::new(NTSC_TESTSRC_DV[..NTSC_FRAME_BYTES].to_vec());
             let image = DifDvVideoDecoder.decode(&frame);
             assert_matches_oracle(&image, NTSC_TESTSRC_JPG);
+        }
+
+        // Issue #29: interlaced (dct_mode=1, "248" 2x4x8 IDCT) fixtures, plus
+        // progressive-motion and heavy-noise fixtures kept as regression pins
+        // for the (already correct) 88 path.
+
+        const PAL_INTERLACED_DV: &[u8] = include_bytes!("../../fixtures/reference-pal-interlaced.dv");
+        const PAL_INTERLACED_JPG: &[u8] = include_bytes!("../../fixtures/reference-pal-interlaced.jpg");
+        const NTSC_INTERLACED_DV: &[u8] = include_bytes!("../../fixtures/reference-ntsc-interlaced.dv");
+        const NTSC_INTERLACED_JPG: &[u8] = include_bytes!("../../fixtures/reference-ntsc-interlaced.jpg");
+        const PAL_MOTION_DV: &[u8] = include_bytes!("../../fixtures/reference-pal-motion.dv");
+        const PAL_MOTION_JPG: &[u8] = include_bytes!("../../fixtures/reference-pal-motion.jpg");
+        const PAL_HEAVYNOISE_DV: &[u8] = include_bytes!("../../fixtures/reference-pal-heavynoise.dv");
+        const PAL_HEAVYNOISE_JPG: &[u8] = include_bytes!("../../fixtures/reference-pal-heavynoise.jpg");
+
+        #[test]
+        fn pal_interlaced_matches_ffmpegs_decode_per_cell() {
+            // The failing case: real interlaced content with inter-field
+            // motion exercises dct_mode=1 "248" blocks throughout the frame.
+            let frame = DvFrame::new(PAL_INTERLACED_DV[..PAL_FRAME_BYTES].to_vec());
+            let image = DifDvVideoDecoder.decode(&frame);
+            assert_matches_oracle(&image, PAL_INTERLACED_JPG);
+        }
+
+        #[test]
+        fn ntsc_interlaced_matches_ffmpegs_decode_per_cell() {
+            // NTSC's 4:1:1 chroma shapes the 248 path differently than
+            // PAL's 4:2:0, so it needs its own fixture, not just PAL's.
+            let frame = DvFrame::new(NTSC_INTERLACED_DV[..NTSC_FRAME_BYTES].to_vec());
+            let image = DifDvVideoDecoder.decode(&frame);
+            assert_matches_oracle(&image, NTSC_INTERLACED_JPG);
+        }
+
+        #[test]
+        fn pal_motion_matches_ffmpegs_decode_per_cell() {
+            // Progressive motion + light noise: regression pin for the
+            // non-interlaced 88 path, which already passes today.
+            let frame = DvFrame::new(PAL_MOTION_DV[..PAL_FRAME_BYTES].to_vec());
+            let image = DifDvVideoDecoder.decode(&frame);
+            assert_matches_oracle(&image, PAL_MOTION_JPG);
+        }
+
+        #[test]
+        fn pal_heavynoise_matches_ffmpegs_decode_per_cell() {
+            // Heavy noise: full quant/VLC stress, another regression pin
+            // that already passes today.
+            let frame = DvFrame::new(PAL_HEAVYNOISE_DV[..PAL_FRAME_BYTES].to_vec());
+            let image = DifDvVideoDecoder.decode(&frame);
+            assert_matches_oracle(&image, PAL_HEAVYNOISE_JPG);
         }
     }
 

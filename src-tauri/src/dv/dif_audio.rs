@@ -55,14 +55,21 @@
 //! space by construction, matching [`crate::dv::audio::AudioFrame`]'s layout
 //! directly. A slot at or beyond the frame's actual sample count (a shorter
 //! non-48-kHz or NTSC-unlocked frame) is left unwritten. The wire value
-//! `0x8000` is the format's "invalid sample" marker and decodes to silence
-//! (0), not its literal (very loud) value.
+//! `0x8000` is the format's "invalid sample" marker — real tape dropouts
+//! produce runs of these — and is concealed by [`conceal_errors`] rather than
+//! decoded at its literal (very loud) value or left as a click to silence:
+//! each invalid slot repeats the temporally previous sample *for that
+//! channel* (the shuffle means that is not simply slot-1 — see
+//! [`conceal_errors`]), matching libdv's `dv_audio.c` and IEC 61834-2's
+//! intent. A first-slot error with nothing earlier to repeat from is repaired
+//! from the next valid sample instead; an entirely invalid frame is silence.
 //!
 //! ## 12-bit nonlinear samples (32 kHz, 2 stereo pairs)
 //!
 //! Three bytes carry two 12-bit samples (`lc`, `rc`); [`expand_12_to_16`] is
 //! ffmpeg/libdv's companding curve, expanding a signed 12-bit magnitude to a
-//! 16-bit linear one. The value `0x800` is this mode's invalid-sample marker.
+//! 16-bit linear one. The value `0x800` is this mode's invalid-sample marker,
+//! concealed the same way as 16-bit's `0x8000` (see above, [`conceal_errors`]).
 //! The frame's first half of DIF sequences carries the first stereo pair
 //! (mapped to L/R here), the second half a second pair this decoder drops —
 //! matching this codebase's stereo-only [`crate::dv::audio::AudioFrame`].
@@ -70,10 +77,17 @@
 //! ## Resampling
 //!
 //! 44.1 kHz and 32 kHz frames are linearly resampled per frame to
-//! `standard.audio_samples_per_frame()` at 48 kHz ([`resample_stereo_linear`]).
-//! Locked-audio PAL is a constant 1920 samples/frame; NTSC's per-frame count
-//! is read from the AS pack rather than assumed, so an unlocked NTSC stream's
-//! natural jitter (~1580-1620) passes through as the returned frame's length.
+//! `standard.audio_samples_per_frame()` at 48 kHz ([`resample_stereo_linear`])
+//! using a continuous-rate mapping (`pos = i * in_frames / out_frames`) so
+//! successive per-frame calls keep uniform sample spacing across the
+//! boundary between them — an endpoint-stretching mapping (`i * (in_frames-1)
+//! / (out_frames-1)`) looks right in isolation but rescales each frame to fit
+//! its own endpoints exactly, warping every frame by about one sample and
+//! producing a periodic discontinuity at the video frame rate (audible as
+//! ~25 Hz roughness). Locked-audio PAL is a constant 1920 samples/frame;
+//! NTSC's per-frame count is read from the AS pack rather than assumed, so an
+//! unlocked NTSC stream's natural jitter (~1580-1620) passes through as the
+//! returned frame's length.
 
 use super::audio::{AudioFrame, DvAudioDecoder, AUDIO_CHANNELS};
 use super::synth::{DIF_BLOCK_BYTES, SEQUENCE_BYTES};
@@ -226,14 +240,16 @@ fn resample_stereo_linear(samples: &[i16], in_frames: usize, out_frames: usize) 
     }
     let mut out = Vec::with_capacity(out_frames * AUDIO_CHANNELS);
     for i in 0..out_frames {
-        // Maps output frame i onto the input's [0, in_frames-1] span so both
-        // endpoints line up exactly; a single input frame just repeats.
-        let pos = if in_frames == 1 || out_frames == 1 {
-            0.0
-        } else {
-            i as f64 * (in_frames - 1) as f64 / (out_frames - 1) as f64
-        };
-        let idx0 = pos.floor() as usize;
+        // Continuous-rate mapping: pos's slope (in_frames / out_frames) is
+        // the true rate ratio everywhere, so this frame's sample spacing
+        // lines up with the next frame's at the boundary (module doc) —
+        // unlike mapping output i onto the input's [0, in_frames-1] span
+        // (which forces both endpoints to line up exactly per frame, at the
+        // cost of a slightly wrong, frame-dependent effective rate). idx1
+        // clamps to the last input frame so the tail holds rather than
+        // overshoots.
+        let pos = i as f64 * in_frames as f64 / out_frames as f64;
+        let idx0 = (pos.floor() as usize).min(in_frames - 1);
         let idx1 = (idx0 + 1).min(in_frames - 1);
         let frac = pos - idx0 as f64;
         for ch in 0..AUDIO_CHANNELS {
@@ -245,13 +261,51 @@ fn resample_stereo_linear(samples: &[i16], in_frames: usize, out_frames: usize) 
     out
 }
 
+/// Repairs the sample-slots `invalid` flags, in place, by repeating each
+/// invalid slot's temporally previous sample *for the same channel*. Samples
+/// are laid out interleaved stereo (module doc: L even slots, R odd slots),
+/// so "previous" for a given channel is `slot - AUDIO_CHANNELS`, not
+/// `slot - 1` — a real tape's error bursts land irregularly across the
+/// shuffle, so a naive "previous decoded value" would often repeat the wrong
+/// channel or a temporally unrelated sample. A leading run with no earlier
+/// valid sample repairs from the first valid sample instead (repeating
+/// backward); a channel with no valid sample anywhere in the frame is left
+/// silent. This decoder is stateless across frames, so a first-slot error
+/// right at a frame boundary can still click after concealment (there is no
+/// carried-over "previous frame" to repair from) — accepted as a rare edge
+/// case rather than adding cross-frame state for it.
+fn conceal_errors(samples: &mut [i16], invalid: &[bool], sample_count: usize) {
+    for ch in 0..AUDIO_CHANNELS {
+        let first_valid_slot = (0..sample_count)
+            .map(|n| n * AUDIO_CHANNELS + ch)
+            .find(|&slot| !invalid[slot]);
+
+        let mut last_valid: Option<i16> = None;
+        for n in 0..sample_count {
+            let slot = n * AUDIO_CHANNELS + ch;
+            if invalid[slot] {
+                // Falls back to the first valid sample in this channel when
+                // there is no earlier one yet (a leading invalid run); stays
+                // silent (the slot's initialized 0) when there is no valid
+                // sample anywhere in the channel.
+                if let Some(v) = last_valid.or_else(|| first_valid_slot.map(|s| samples[s])) {
+                    samples[slot] = v;
+                }
+            } else {
+                last_valid = Some(samples[slot]);
+            }
+        }
+    }
+}
+
 /// Decodes one frame's worth of 12-bit-nonlinear audio (32 kHz, 2 stereo
 /// pairs): 3 bytes carry 2 companded 12-bit samples (`lc`, `rc`), expanded to
 /// 16-bit linear by [`expand_12_to_16`]. Only the frame's first stereo pair —
 /// DIF sequences `0..dif_sequences/2`, mapped L = channel 1, R = channel 2 —
 /// is decoded; the second pair (the second half of the sequences) is dropped,
 /// matching this codebase's stereo-only [`AudioFrame`]. The wire value
-/// `0x800` is this mode's invalid-sample marker and decodes to silence.
+/// `0x800` is this mode's invalid-sample marker, concealed by
+/// [`conceal_errors`] like the 16-bit path's `0x8000`.
 fn decode_12bit(
     bytes: &[u8],
     standard: VideoStandard,
@@ -259,6 +313,7 @@ fn decode_12bit(
     sample_count: usize,
 ) -> Vec<i16> {
     let mut samples = vec![0i16; sample_count * AUDIO_CHANNELS];
+    let mut invalid = vec![false; samples.len()];
     let valid_bytes = sample_count * AUDIO_CHANNELS * 2;
     let half_ch = standard.dif_sequences() / 2;
 
@@ -275,20 +330,27 @@ fn decode_12bit(
             for (k, d) in (0..AUDIO_DATA_BYTES - 2).step_by(3).enumerate() {
                 let lc12 = ((data[d] as u16) << 4) | (data[d + 2] as u16 >> 4);
                 let rc12 = ((data[d + 1] as u16) << 4) | (data[d + 2] as u16 & 0x0f);
-                let lc = if lc12 == 0x800 { 0 } else { expand_12_to_16(lc12) };
-                let rc = if rc12 == 0x800 { 0 } else { expand_12_to_16(rc12) };
 
                 let l_slot = params.shuffle[seq][j] as usize + k * params.audio_stride;
                 let r_slot = params.shuffle[seq + half_ch][j] as usize + k * params.audio_stride;
                 if l_slot * 2 < valid_bytes {
-                    samples[l_slot] = lc;
+                    if lc12 == 0x800 {
+                        invalid[l_slot] = true; // DV's invalid/error-sample marker; repaired below.
+                    } else {
+                        samples[l_slot] = expand_12_to_16(lc12);
+                    }
                 }
                 if r_slot * 2 < valid_bytes {
-                    samples[r_slot] = rc;
+                    if rc12 == 0x800 {
+                        invalid[r_slot] = true;
+                    } else {
+                        samples[r_slot] = expand_12_to_16(rc12);
+                    }
                 }
             }
         }
     }
+    conceal_errors(&mut samples, &invalid, sample_count);
     samples
 }
 
@@ -323,6 +385,7 @@ fn decode_16bit(
     sample_count: usize,
 ) -> Vec<i16> {
     let mut samples = vec![0i16; sample_count * AUDIO_CHANNELS];
+    let mut invalid = vec![false; samples.len()];
     let valid_bytes = sample_count * AUDIO_CHANNELS * 2; // the `of` bound below is stated in bytes, matching the wire format's own accounting.
 
     for seq in 0..standard.dif_sequences() {
@@ -339,14 +402,15 @@ fn decode_16bit(
                     continue;
                 }
                 let sample = i16::from_be_bytes([data[d], data[d + 1]]);
-                samples[slot] = if sample == i16::MIN {
-                    0 // DV's invalid/error-sample marker (wire value 0x8000).
+                if sample == i16::MIN {
+                    invalid[slot] = true; // DV's invalid/error-sample marker (wire value 0x8000); repaired below.
                 } else {
-                    sample
-                };
+                    samples[slot] = sample;
+                }
             }
         }
     }
+    conceal_errors(&mut samples, &invalid, sample_count);
     samples
 }
 
@@ -628,7 +692,13 @@ mod tests {
         /// redundancy needed here, unlike real tape) and every sequence gets
         /// the minimal header/DSF bytes real DV and [`VideoStandard::of_frame`]
         /// both key off — the `synth` skeleton's approach.
-        pub(super) fn encode_clip(frames: usize, freq_hz: f64, peak: f64) -> Vec<u8> {
+        ///
+        /// `error_slots` names output sample-slots (in the same flat,
+        /// `l_slot`/`r_slot` numbering [`decode_12bit`] itself produces) to
+        /// write as the format's 12-bit invalid-sample marker (`0x800`)
+        /// instead of the tone — so error-concealment tests can plant one at
+        /// an exact, known position. Empty for a clean fixture.
+        pub(super) fn encode_clip(frames: usize, freq_hz: f64, peak: f64, error_slots: &[usize]) -> Vec<u8> {
             let standard = VideoStandard::Pal;
             let params = standard_audio_params(standard);
             let half_ch = standard.dif_sequences() / 2;
@@ -689,7 +759,17 @@ mod tests {
                                     params.shuffle[seq + half_ch][j] as usize + k * params.audio_stride;
                                 let l = tone.get(l_slot).copied().unwrap_or(0);
                                 let r = tone.get(r_slot).copied().unwrap_or(0);
-                                (compress_16_to_12(l), compress_16_to_12(r))
+                                let lc = if error_slots.contains(&l_slot) {
+                                    0x800
+                                } else {
+                                    compress_16_to_12(l)
+                                };
+                                let rc = if error_slots.contains(&r_slot) {
+                                    0x800
+                                } else {
+                                    compress_16_to_12(r)
+                                };
+                                (lc, rc)
                             } else {
                                 (0u16, 0u16) // second pair: silence.
                             };
@@ -717,7 +797,7 @@ mod tests {
         #[test]
         #[ignore]
         fn regenerate_the_handmade_12bit_fixture() {
-            let clip = encode_clip(3, 1000.0, 16_000.0);
+            let clip = encode_clip(3, 1000.0, 16_000.0, &[]);
 
             let path = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/handmade-pal-tone1k-32k12.dv");
             std::fs::write(path, &clip).expect("write handmade 12-bit fixture");
@@ -725,13 +805,68 @@ mod tests {
 
         #[test]
         fn a_generated_frame_round_trips_through_this_modules_own_12bit_decoder() {
-            let clip = encode_clip(1, 1000.0, 16_000.0);
+            let clip = encode_clip(1, 1000.0, 16_000.0, &[]);
             let frame = DvFrame::new(clip);
 
             let audio = DifDvAudioDecoder.decode(&frame);
 
             assert_eq!(audio.frame_count(), 1920, "32 kHz resamples up to the PAL 48 kHz slot count");
             assert!(!audio.is_silent());
+        }
+
+        /// Issue #29 (audio half), defect 1: a mid-tone 12-bit error marker
+        /// (wire value `0x800`) must be concealed by repeating the
+        /// temporally previous sample for that channel, not decoded to a
+        /// literal loud value or clicked to zero. `100` and its predecessor
+        /// `98` are both L-channel output slots [`decode_12bit`] actually
+        /// produces (`AUDIO_SHUFFLE_625` row 2 col 8, and row 0 col 5,
+        /// respectively, both at `k=0`) — chosen so this test does not depend
+        /// on this generator's own `tone.get(slot)` indexing quirk applying
+        /// past slot `SAMPLE_COUNT`.
+        #[test]
+        fn a_mid_tone_error_marker_is_concealed_from_its_predecessor_not_zeroed() {
+            let error_slot = 100;
+            let predecessor_slot = 98;
+            let clip = encode_clip(1, 1000.0, 16_000.0, &[error_slot]);
+            let frame = DvFrame::new(clip);
+            let standard = VideoStandard::Pal;
+            let params = standard_audio_params(standard);
+            let as_pack = find_as_pack(frame.as_bytes(), standard, &params).expect("valid AS pack");
+            let native = decode_12bit(frame.as_bytes(), standard, &params, as_pack.sample_count);
+
+            assert_ne!(native[predecessor_slot], 0, "test needs a non-zero predecessor to be meaningful");
+            assert_eq!(
+                native[error_slot], native[predecessor_slot],
+                "the marked 12-bit sample must repeat its predecessor exactly, not click to zero",
+            );
+        }
+
+        #[test]
+        fn the_first_slot_invalid_is_repaired_forward_from_the_next_valid_sample() {
+            // Slot 0 (row 0 col 0, k=0) and slot 2 (row 2 col 3, k=0) are
+            // both real L-channel output positions this generator produces.
+            let clip = encode_clip(1, 1000.0, 16_000.0, &[0]);
+            let frame = DvFrame::new(clip);
+            let standard = VideoStandard::Pal;
+            let params = standard_audio_params(standard);
+            let as_pack = find_as_pack(frame.as_bytes(), standard, &params).expect("valid AS pack");
+            let native = decode_12bit(frame.as_bytes(), standard, &params, as_pack.sample_count);
+
+            assert_eq!(
+                native[0], native[2],
+                "a first-slot error with nothing earlier to repeat repairs from the next valid sample",
+            );
+        }
+
+        #[test]
+        fn an_entirely_invalid_frame_conceals_to_silence() {
+            let all_slots: Vec<usize> = (0..SAMPLE_COUNT * AUDIO_CHANNELS).collect();
+            let clip = encode_clip(1, 1000.0, 16_000.0, &all_slots);
+            let frame = DvFrame::new(clip);
+
+            let audio = DifDvAudioDecoder.decode(&frame);
+
+            assert!(audio.is_silent(), "no valid 12-bit sample anywhere in the frame conceals to silence");
         }
 
         #[test]
@@ -837,6 +972,327 @@ mod tests {
                 (900.0..=1100.0).contains(&estimated_hz),
                 "resampled tone should stay near 1 kHz, estimated {estimated_hz} Hz",
             );
+        }
+    }
+
+    /// Issue #29 (audio half), defect 1: [`conceal_errors`] in isolation,
+    /// independent of either quantization mode's wire framing.
+    mod conceal_errors_unit {
+        use super::*;
+
+        #[test]
+        fn repeats_the_previous_valid_sample_for_the_same_channel() {
+            // 4 interleaved stereo sample-frames; L slots 0,2,4,6 = 10,20,?,40
+            // (frame 2's L is the error), R slots 1,3,5,7 = 100,200,?,400
+            // (frame 2's R is the error too) — a same-instant L+R dropout.
+            let mut samples = vec![10, 100, 20, 200, 0, 0, 40, 400];
+            let invalid = vec![false, false, false, false, true, true, false, false];
+
+            conceal_errors(&mut samples, &invalid, 4);
+
+            assert_eq!(samples, vec![10, 100, 20, 200, 20, 200, 40, 400]);
+        }
+
+        #[test]
+        fn repeats_across_a_multi_sample_burst() {
+            // Interleaved stereo, 5 sample-frames: L (even slots) carries a
+            // 3-sample error burst at frames 1-3; R (odd slots) stays valid
+            // throughout, and must be untouched by L's repair.
+            let mut samples = vec![10, 100, 0, 200, 0, 300, 0, 400, 40, 500];
+            let invalid = vec![false, false, true, false, true, false, true, false, false, false];
+
+            conceal_errors(&mut samples, &invalid, 5);
+
+            assert_eq!(
+                samples,
+                vec![10, 100, 10, 200, 10, 300, 10, 400, 40, 500],
+                "a whole error burst repeats the last good sample, and the other channel is untouched",
+            );
+        }
+
+        #[test]
+        fn repairs_a_leading_invalid_slot_from_the_next_valid_sample() {
+            let mut samples = vec![0, 0, 20, 200, 30, 300];
+            let invalid = vec![true, true, false, false, false, false];
+
+            conceal_errors(&mut samples, &invalid, 3);
+
+            assert_eq!(samples, vec![20, 200, 20, 200, 30, 300], "no earlier sample to repeat, so it repairs forward");
+        }
+
+        #[test]
+        fn leaves_an_entirely_invalid_channel_silent() {
+            let mut samples = vec![0, 0, 0, 0, 0, 0];
+            let invalid = vec![true, true, true, true, true, true];
+
+            conceal_errors(&mut samples, &invalid, 3);
+
+            assert_eq!(samples, vec![0, 0, 0, 0, 0, 0]);
+        }
+    }
+
+    /// Issue #29 (audio half), defect 1: end-to-end error-marker concealment
+    /// through the real 16-bit decode path (16-bit's DIF layout is simpler
+    /// than 12-bit's — no companding, no dropped second stereo pair — so this
+    /// exercises [`conceal_errors`] via the frame/shuffle/unshuffle machinery
+    /// directly rather than duplicating [`handmade_12bit`]'s setup).
+    mod handmade_16bit {
+        use super::*;
+        use crate::dv::synth::HEADER_SECTION_ID;
+        use crate::dv::{DSF_BYTE_OFFSET, DSF_PAL_BIT, PAL_FRAME_BYTES};
+
+        /// PAL locked 48 kHz sample count per frame (`audio_min_samples[0]`
+        /// 1896 + AF SIZE 24).
+        const SAMPLE_COUNT: usize = 1920;
+        const FREQ_INDEX_48K: usize = 0;
+
+        /// Test-support 16-bit encoder: unlike 12-bit, ffmpeg *can* encode
+        /// plain 16-bit/48 kHz DV audio (see `reference_fixtures` above), but
+        /// not with a deliberately placed error marker (wire value `0x8000`)
+        /// mid-tone — exactly what concealment tests need. Builds one PAL DV
+        /// frame directly from caller-supplied per-channel sample arrays
+        /// (`left`/`right`, each `SAMPLE_COUNT` samples in temporal order),
+        /// mirroring [`handmade_12bit::encode_clip`]'s skeleton/AAUX-pack
+        /// setup but writing straight 16-bit samples per the module doc's
+        /// shuffle instead of companded 12-bit codes.
+        fn encode_frame(left: &[i16], right: &[i16]) -> Vec<u8> {
+            assert_eq!(left.len(), SAMPLE_COUNT);
+            assert_eq!(right.len(), SAMPLE_COUNT);
+            let standard = VideoStandard::Pal;
+            let params = standard_audio_params(standard);
+            let af_size = (SAMPLE_COUNT - params.audio_min_samples[FREQ_INDEX_48K]) as u8;
+
+            let mut bytes = vec![0u8; PAL_FRAME_BYTES];
+            for seq in 0..standard.dif_sequences() {
+                let seq_start = seq * SEQUENCE_BYTES;
+                bytes[seq_start] = HEADER_SECTION_ID;
+                bytes[seq_start + 1] = 0x07;
+                bytes[seq_start + DSF_BYTE_OFFSET] = DSF_PAL_BIT | 0x3f;
+            }
+
+            let half_ch = standard.dif_sequences() / 2;
+            for seq in 0..standard.dif_sequences() {
+                let seq_start = seq * SEQUENCE_BYTES;
+                let is_l = seq < half_ch;
+                for (j, &block_pos) in AUDIO_BLOCK_POSITIONS.iter().enumerate() {
+                    let block_start = seq_start + block_pos * DIF_BLOCK_BYTES;
+                    let pack_start = block_start + AUDIO_BLOCK_ID_BYTES;
+
+                    bytes[pack_start] = AAUX_AS_PACK_HEADER;
+                    bytes[pack_start + 1] = (1 << 7) | (1 << 6) | af_size;
+                    bytes[pack_start + 2] = 0;
+                    bytes[pack_start + 3] = (1 << 7) | (1 << 6) | (1 << 5); // dsf=1 (PAL), stype=0 (2ch)
+                    bytes[pack_start + 4] = (1 << 7) | ((FREQ_INDEX_48K as u8) << 3) | QUANT_16BIT_LINEAR;
+
+                    let data_start = block_start + AUDIO_DATA_OFFSET;
+                    for (k, d) in (0..AUDIO_DATA_BYTES).step_by(2).enumerate() {
+                        let slot = params.shuffle[seq][j] as usize + k * params.audio_stride;
+                        // L rows' shuffle entries are even output slots, R
+                        // rows' their L counterpart + 1 (module doc) — divide
+                        // back down to a plain temporal per-channel index
+                        // into `left`/`right`.
+                        let sample = if is_l {
+                            left.get(slot / 2).copied().unwrap_or(0)
+                        } else {
+                            right.get((slot - 1) / 2).copied().unwrap_or(0)
+                        };
+                        let i = data_start + d;
+                        let be = sample.to_be_bytes();
+                        bytes[i] = be[0];
+                        bytes[i + 1] = be[1];
+                    }
+                }
+            }
+            bytes
+        }
+
+        /// A 1 kHz/16000-peak sine, `SAMPLE_COUNT` samples at 48 kHz.
+        fn tone() -> Vec<i16> {
+            (0..SAMPLE_COUNT)
+                .map(|n| {
+                    let t = n as f64 / 48_000.0;
+                    (16_000.0 * (std::f64::consts::TAU * 1000.0 * t).sin()).round() as i16
+                })
+                .collect()
+        }
+
+        #[test]
+        fn a_mid_tone_error_marker_is_concealed_from_its_predecessor_not_zeroed() {
+            let mut left = tone();
+            let right = tone();
+            assert_ne!(left[499], 0, "test needs a non-zero predecessor to be meaningful");
+            left[500] = i16::MIN; // the wire's invalid-sample marker (0x8000).
+
+            let frame = DvFrame::new(encode_frame(&left, &right));
+            let audio = DifDvAudioDecoder.decode(&frame);
+
+            assert_eq!(audio.frame_count(), SAMPLE_COUNT, "48 kHz needs no resampling");
+            let decoded_left: Vec<i16> = audio.samples.iter().step_by(2).copied().collect();
+            assert_eq!(
+                decoded_left[500], left[499],
+                "the marked sample must repeat its predecessor exactly, not click to zero",
+            );
+            assert_eq!(decoded_left[499], left[499], "the predecessor itself decodes untouched");
+        }
+
+        #[test]
+        fn a_burst_of_consecutive_error_markers_all_repeat_the_last_good_sample() {
+            let mut left = tone();
+            let right = tone();
+            assert_ne!(left[699], 0, "test needs a non-zero predecessor to be meaningful");
+            for n in 700..705 {
+                left[n] = i16::MIN;
+            }
+
+            let frame = DvFrame::new(encode_frame(&left, &right));
+            let audio = DifDvAudioDecoder.decode(&frame);
+
+            let decoded_left: Vec<i16> = audio.samples.iter().step_by(2).copied().collect();
+            for n in 700..705 {
+                assert_eq!(
+                    decoded_left[n], left[699],
+                    "sample {n} in the error burst must hold the last good sample, not dip toward zero",
+                );
+            }
+        }
+
+        #[test]
+        fn the_first_sample_invalid_is_repaired_forward_from_the_next_valid_sample() {
+            let mut left = tone();
+            let right = tone();
+            assert_ne!(left[1], 0, "test needs a non-zero next sample to be meaningful");
+            left[0] = i16::MIN;
+
+            let frame = DvFrame::new(encode_frame(&left, &right));
+            let audio = DifDvAudioDecoder.decode(&frame);
+
+            let decoded_left: Vec<i16> = audio.samples.iter().step_by(2).copied().collect();
+            assert_eq!(
+                decoded_left[0], left[1],
+                "a first-slot error with no earlier valid sample repairs from the next valid one",
+            );
+        }
+
+        #[test]
+        fn an_entirely_invalid_frame_decodes_to_silence() {
+            let left = vec![i16::MIN; SAMPLE_COUNT];
+            let right = vec![i16::MIN; SAMPLE_COUNT];
+
+            let frame = DvFrame::new(encode_frame(&left, &right));
+            let audio = DifDvAudioDecoder.decode(&frame);
+
+            assert!(audio.is_silent(), "no valid sample anywhere in the frame conceals to silence");
+        }
+    }
+
+    /// Issue #29 (audio half), defect 2: [`resample_stereo_linear`]'s
+    /// continuous-rate mapping must keep uniform sample spacing across the
+    /// boundary between two per-frame calls — the real decode path's actual
+    /// usage pattern (once per video frame, never the whole clip at once).
+    mod resample_phase_continuity {
+        use super::*;
+
+        /// `n` interleaved-stereo samples (both channels carrying the same
+        /// tone) of a continuous sine, starting at global sample index
+        /// `start` — so two consecutive frames of one longer, continuous
+        /// tone are built by calling this twice with `start` and `start + n`.
+        fn sine_stereo(start: usize, n: usize, freq_hz: f64, fs_hz: f64, peak: f64) -> Vec<i16> {
+            let mut out = Vec::with_capacity(n * AUDIO_CHANNELS);
+            for i in 0..n {
+                let t = (start + i) as f64 / fs_hz;
+                let s = (peak * (std::f64::consts::TAU * freq_hz * t).sin()).round() as i16;
+                out.push(s);
+                out.push(s);
+            }
+            out
+        }
+
+        /// Root-mean-square error of `actual` against the continuous sine
+        /// sampled directly at `fs_out` — the metric this test actually
+        /// checks. A literal adjacent-sample "step" bound turns out not to
+        /// discriminate the two mappings *at all*: both map output index
+        /// `out_frames - 1` to input position exactly `in_frames - 1` by
+        /// construction (the endpoint map by definition; the continuous-rate
+        /// map because `(out_frames-1) * in_frames / out_frames` always
+        /// lands in the final unit interval before `in_frames`, so `idx1`
+        /// clamps and the leftover fraction is discarded either way) — so
+        /// the single sample right at a frame boundary, and the step into
+        /// it, are provably identical between the two implementations, and
+        /// checking only that misses the bug entirely (verified empirically
+        /// before writing this test). The actual defect shows up as
+        /// *elevated error throughout the back half of each frame* (the
+        /// endpoint map's compressed rate has to visibly "catch up" to hit
+        /// its forced endpoint), which RMS-over-the-whole-signal captures
+        /// and a single worst-sample check does not.
+        fn rms_error_vs_ideal_sine(actual: &[i16], freq_hz: f64, fs_out: f64, peak: f64) -> f64 {
+            let sum_sq: f64 = actual
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| {
+                    let t = i as f64 / fs_out;
+                    let ideal = (peak * (std::f64::consts::TAU * freq_hz * t).sin()).round();
+                    (s as f64 - ideal).powi(2)
+                })
+                .sum();
+            (sum_sq / actual.len() as f64).sqrt()
+        }
+
+        #[test]
+        fn resampling_two_consecutive_frames_stays_close_to_the_continuous_tone() {
+            // A 32 kHz-like ratio (3:2) scaled down for a fast test.
+            let in_frames = 320;
+            let out_frames = 480;
+            let freq_hz = 300.0;
+            let fs_in = 32_000.0;
+            let fs_out = 48_000.0;
+            let peak = 16_000.0;
+
+            let chunk1 = sine_stereo(0, in_frames, freq_hz, fs_in, peak);
+            let chunk2 = sine_stereo(in_frames, in_frames, freq_hz, fs_in, peak);
+
+            let out1 = resample_stereo_linear(&chunk1, in_frames, out_frames);
+            let out2 = resample_stereo_linear(&chunk2, in_frames, out_frames);
+
+            let left: Vec<i16> =
+                out1.iter().step_by(2).chain(out2.iter().step_by(2)).copied().collect();
+
+            // With the old endpoint-stretching map this RMS is ~128 (each
+            // frame's compressed rate has to catch up to its forced
+            // endpoint); the continuous-rate map keeps it ~15 — comfortably
+            // under a threshold picked well below the old mapping's error
+            // and well above the new mapping's (values derived empirically,
+            // see the doc above).
+            let rms = rms_error_vs_ideal_sine(&left, freq_hz, fs_out, peak);
+            assert!(
+                rms < 50.0,
+                "resampled output's RMS error against the continuous tone is {rms}, \
+                 consistent with a frame-boundary phase warp (the old endpoint-stretching \
+                 mapping scores ~128 here; the continuous-rate mapping ~15)",
+            );
+        }
+
+        #[test]
+        fn a_single_input_frame_still_repeats_when_resampled() {
+            let out = resample_stereo_linear(&[5, -5], 1, 4);
+            assert_eq!(out, vec![5, -5, 5, -5, 5, -5, 5, -5]);
+        }
+
+        #[test]
+        fn the_final_output_frames_hold_the_last_input_value() {
+            let samples = [1, 2, 3, 4, 5, 6]; // 3 stereo frames.
+            let out = resample_stereo_linear(&samples, 3, 10);
+            assert_eq!(
+                &out[out.len() - 2..],
+                &[5, 6],
+                "the tail must hold, not overshoot past the last input frame",
+            );
+        }
+
+        #[test]
+        fn continuous_rate_mapping_anchors_the_first_output_frame() {
+            let samples = [10, -10, 20, -20, 30, -30];
+            let out = resample_stereo_linear(&samples, 3, 6);
+            assert_eq!(&out[..2], &[10, -10], "output must start at the first input frame");
         }
     }
 }
