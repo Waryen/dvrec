@@ -200,9 +200,78 @@ impl DvAudioDecoder for DifDvAudioDecoder {
             QUANT_16BIT_LINEAR => AudioFrame {
                 samples: decode_16bit(bytes, standard, &params, as_pack.sample_count),
             },
-            _ => silence(), // 12-bit nonlinear lands in the next commit.
+            QUANT_12BIT_NONLINEAR => AudioFrame {
+                samples: decode_12bit(bytes, standard, &params, as_pack.sample_count),
+            },
+            _ => silence(), // find_as_pack already rejects any other QU code.
         }
     }
+}
+
+/// Decodes one frame's worth of 12-bit-nonlinear audio (32 kHz, 2 stereo
+/// pairs): 3 bytes carry 2 companded 12-bit samples (`lc`, `rc`), expanded to
+/// 16-bit linear by [`expand_12_to_16`]. Only the frame's first stereo pair —
+/// DIF sequences `0..dif_sequences/2`, mapped L = channel 1, R = channel 2 —
+/// is decoded; the second pair (the second half of the sequences) is dropped,
+/// matching this codebase's stereo-only [`AudioFrame`]. The wire value
+/// `0x800` is this mode's invalid-sample marker and decodes to silence.
+fn decode_12bit(
+    bytes: &[u8],
+    standard: VideoStandard,
+    params: &StandardAudioParams,
+    sample_count: usize,
+) -> Vec<i16> {
+    let mut samples = vec![0i16; sample_count * AUDIO_CHANNELS];
+    let valid_bytes = sample_count * AUDIO_CHANNELS * 2;
+    let half_ch = standard.dif_sequences() / 2;
+
+    for seq in 0..half_ch {
+        let seq_start = seq * SEQUENCE_BYTES;
+        for (j, &block_pos) in AUDIO_BLOCK_POSITIONS.iter().enumerate() {
+            let block_start = seq_start + block_pos * DIF_BLOCK_BYTES;
+            let Some(block) = bytes.get(block_start..block_start + DIF_BLOCK_BYTES) else {
+                continue;
+            };
+            let data = &block[AUDIO_DATA_OFFSET..];
+            // Each 3-byte group packs 2 twelve-bit samples: d and d+1 hold
+            // the high 8 bits of L and R, d+2 the low nibble of each.
+            for (k, d) in (0..AUDIO_DATA_BYTES - 2).step_by(3).enumerate() {
+                let lc12 = ((data[d] as u16) << 4) | (data[d + 2] as u16 >> 4);
+                let rc12 = ((data[d + 1] as u16) << 4) | (data[d + 2] as u16 & 0x0f);
+                let lc = if lc12 == 0x800 { 0 } else { expand_12_to_16(lc12) };
+                let rc = if rc12 == 0x800 { 0 } else { expand_12_to_16(rc12) };
+
+                let l_slot = params.shuffle[seq][j] as usize + k * params.audio_stride;
+                let r_slot = params.shuffle[seq + half_ch][j] as usize + k * params.audio_stride;
+                if l_slot * 2 < valid_bytes {
+                    samples[l_slot] = lc;
+                }
+                if r_slot * 2 < valid_bytes {
+                    samples[r_slot] = rc;
+                }
+            }
+        }
+    }
+    samples
+}
+
+/// Expands a signed 12-bit companded sample (`raw12` in `0..0x1000`,
+/// two's-complement) to a linear 16-bit one — the DV audio companding curve
+/// (ffmpeg/libdv's `dv_audio_12to16`): a piecewise floating-point-style
+/// expansion, near-linear around zero and coarser toward the extremes.
+fn expand_12_to_16(raw12: u16) -> i16 {
+    let sample: u16 = if raw12 < 0x800 { raw12 } else { raw12 | 0xf000 };
+    let shift = (sample & 0xf00) >> 8;
+    let result: u16 = if !(0x2..=0xd).contains(&shift) {
+        sample
+    } else if shift < 0x8 {
+        let shift = shift - 1;
+        sample.wrapping_sub(256 * shift) << shift
+    } else {
+        let shift = 0xe - shift;
+        (sample.wrapping_add(256 * shift + 1) << shift).wrapping_sub(1)
+    };
+    result as i16
 }
 
 /// Decodes one frame's worth of 16-bit-linear audio: every audio DIF block's
@@ -420,6 +489,237 @@ mod tests {
 
             assert_eq!(audio.frame_count(), 1920);
             assert!(!audio.is_silent(), "audio decoding must not depend on video content");
+        }
+    }
+
+    /// Test-support 12-bit encoder: ffmpeg cannot *encode* 12-bit DV audio,
+    /// so this hand-rolled writer builds the fixture instead. It is verified
+    /// non-circularly by having system ffmpeg *decode* the result — ffmpeg
+    /// ships an independent 12-bit reader (`libavformat/dv.c`'s
+    /// `dv_extract_audio`) that this module's own [`decode_12bit`] must
+    /// agree with.
+    mod handmade_12bit {
+        use super::*;
+        use crate::dv::synth::HEADER_SECTION_ID;
+        use crate::dv::{DSF_BYTE_OFFSET, DSF_PAL_BIT, PAL_FRAME_BYTES};
+
+        /// PAL locked 32 kHz sample count per frame (audio_min_samples[2] +
+        /// AF SIZE 16, matching `reference-pal-tone1k-32k.dv`'s own AS pack).
+        const SAMPLE_COUNT: usize = 1280;
+        const FREQ_INDEX_32K: usize = 2;
+
+        /// Nearest-match inverse of [`expand_12_to_16`]: the smallest-error
+        /// 12-bit code whose expansion reproduces `sample`. Brute force over
+        /// the 4096-entry domain — this only ever runs in an ignored fixture
+        /// generator, not on any hot path.
+        fn compress_16_to_12(sample: i16) -> u16 {
+            let target = sample as i32;
+            let mut best_raw = 0u16;
+            let mut best_diff = i32::MAX;
+            for raw in 0..0x1000u16 {
+                let diff = (expand_12_to_16(raw) as i32 - target).abs();
+                if diff < best_diff {
+                    best_diff = diff;
+                    best_raw = raw;
+                }
+            }
+            best_raw
+        }
+
+        /// Builds `frames` PAL DV frames carrying a `freq_hz` sine (linear
+        /// peak `peak`) as 32 kHz/12-bit/4ch audio: the first stereo pair
+        /// (channel 1 = L, channel 2 = R, both the tone) lives in DIF
+        /// sequences `0..6`, the second pair (silence) in `6..12` — dropped
+        /// by [`decode_12bit`], written anyway so the frame is realistic.
+        /// Every audio block gets its own valid AAUX AS pack (no ECC
+        /// redundancy needed here, unlike real tape) and every sequence gets
+        /// the minimal header/DSF bytes real DV and [`VideoStandard::of_frame`]
+        /// both key off — the `synth` skeleton's approach.
+        pub(super) fn encode_clip(frames: usize, freq_hz: f64, peak: f64) -> Vec<u8> {
+            let standard = VideoStandard::Pal;
+            let params = standard_audio_params(standard);
+            let half_ch = standard.dif_sequences() / 2;
+            let af_size = (SAMPLE_COUNT - params.audio_min_samples[FREQ_INDEX_32K]) as u8;
+
+            let mut clip = Vec::with_capacity(frames * PAL_FRAME_BYTES);
+            let mut sample_index: u64 = 0;
+
+            for _ in 0..frames {
+                let mut bytes = vec![0u8; PAL_FRAME_BYTES];
+                for seq in 0..standard.dif_sequences() {
+                    let seq_start = seq * SEQUENCE_BYTES;
+                    // A real header block's ID is 3 bytes (section type, DIF
+                    // sequence number + reserved bits fixed at 0b111, and a
+                    // reserved zero byte); byte 3 (the block's own first data
+                    // byte) is conventionally all-ones below the DSF flag.
+                    // ffmpeg's DV demuxer probe pattern-matches this exact
+                    // shape (`dv_probe`'s `0x1f07003f` marker) to recognize
+                    // the container at all — the fields our own decoder
+                    // ignores (byte 1, byte 2, and byte 3's low bits) still
+                    // have to be right for ffmpeg to accept this fixture.
+                    bytes[seq_start] = HEADER_SECTION_ID;
+                    bytes[seq_start + 1] = 0x07;
+                    bytes[seq_start + DSF_BYTE_OFFSET] = DSF_PAL_BIT | 0x3f;
+                }
+
+                // Pair 0's tone for this frame, continuing phase from the
+                // previous frame's last sample (1 kHz at 32 kHz divides the
+                // 1280-sample frame into exactly 40 whole cycles, so this
+                // matters only if `freq_hz` isn't chosen that way).
+                let tone: Vec<i16> = (0..SAMPLE_COUNT)
+                    .map(|n| {
+                        let t = (sample_index + n as u64) as f64 / 32_000.0;
+                        (peak * (std::f64::consts::TAU * freq_hz * t).sin()).round() as i16
+                    })
+                    .collect();
+                sample_index += SAMPLE_COUNT as u64;
+
+                for seq in 0..standard.dif_sequences() {
+                    let seq_start = seq * SEQUENCE_BYTES;
+                    let is_pair0 = seq < half_ch;
+                    for (j, &block_pos) in AUDIO_BLOCK_POSITIONS.iter().enumerate() {
+                        let block_start = seq_start + block_pos * DIF_BLOCK_BYTES;
+                        let pack_start = block_start + AUDIO_BLOCK_ID_BYTES;
+
+                        bytes[pack_start] = AAUX_AS_PACK_HEADER;
+                        bytes[pack_start + 1] = (1 << 7) | (1 << 6) | af_size;
+                        bytes[pack_start + 2] = (seq >= half_ch) as u8;
+                        bytes[pack_start + 3] = (1 << 7) | (1 << 6) | (1 << 5); // dsf=1 (PAL), stype=0 (2ch)
+                        bytes[pack_start + 4] =
+                            (1 << 7) | ((FREQ_INDEX_32K as u8) << 3) | QUANT_12BIT_NONLINEAR;
+
+                        let data_start = block_start + AUDIO_DATA_OFFSET;
+                        for (k, d) in (0..AUDIO_DATA_BYTES - 2).step_by(3).enumerate() {
+                            let (lc, rc) = if is_pair0 {
+                                let l_slot = params.shuffle[seq][j] as usize + k * params.audio_stride;
+                                let r_slot =
+                                    params.shuffle[seq + half_ch][j] as usize + k * params.audio_stride;
+                                let l = tone.get(l_slot).copied().unwrap_or(0);
+                                let r = tone.get(r_slot).copied().unwrap_or(0);
+                                (compress_16_to_12(l), compress_16_to_12(r))
+                            } else {
+                                (0u16, 0u16) // second pair: silence.
+                            };
+                            let i = data_start + d;
+                            bytes[i] = (lc >> 4) as u8;
+                            bytes[i + 1] = (rc >> 4) as u8;
+                            bytes[i + 2] = (((lc & 0x0f) << 4) | (rc & 0x0f)) as u8;
+                        }
+                    }
+                }
+
+                clip.extend_from_slice(&bytes);
+            }
+            clip
+        }
+
+        /// Regenerates `handmade-pal-tone1k-32k12.dv` (3 PAL frames, 1 kHz
+        /// tone, 32 kHz/12-bit/4ch) and its ffmpeg-verified oracle,
+        /// `handmade-pal-tone1k-32k12.pcm`. Not part of the normal run —
+        /// both files are checked in; regenerate with:
+        ///   cargo test --features mock-source -- --ignored regenerate
+        /// then re-verify with system ffmpeg before re-committing the oracle:
+        ///   ffmpeg -f dv -i handmade-pal-tone1k-32k12.dv -vn -f s16le \
+        ///     -c:a pcm_s16le handmade-pal-tone1k-32k12.pcm
+        #[test]
+        #[ignore]
+        fn regenerate_the_handmade_12bit_fixture() {
+            let clip = encode_clip(3, 1000.0, 16_000.0);
+
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/handmade-pal-tone1k-32k12.dv");
+            std::fs::write(path, &clip).expect("write handmade 12-bit fixture");
+        }
+
+        #[test]
+        fn a_generated_frame_round_trips_through_this_modules_own_12bit_decoder() {
+            // Pre-resample: decode() doesn't yet resample 32 kHz up to the
+            // PAL 48 kHz slot count (that lands in a follow-up commit), so
+            // this only pins today's native-rate sample count.
+            let clip = encode_clip(1, 1000.0, 16_000.0);
+            let frame = DvFrame::new(clip);
+
+            let audio = DifDvAudioDecoder.decode(&frame);
+
+            assert_eq!(audio.frame_count(), SAMPLE_COUNT, "32 kHz PAL locked audio is 1280 samples/frame");
+            assert!(!audio.is_silent());
+        }
+
+        #[test]
+        fn expand_12_to_16_is_monotonic_and_fixes_zero_and_the_error_marker() {
+            assert_eq!(expand_12_to_16(0), 0, "raw zero expands to silence");
+
+            // Walk raw codes in *signed* order (-2048..=2047, two's
+            // complement), not raw bit-pattern order — 0x800 sits right after
+            // 0x7ff numerically as a 12-bit pattern, but represents -2048,
+            // the other end of the signed range.
+            let mut previous = i16::MIN;
+            for signed in -2048i16..=2047 {
+                if signed == -2048 {
+                    continue; // the invalid-sample marker (raw 0x800), handled by its caller, not this curve.
+                }
+                let raw = (signed as u16) & 0x0fff;
+                let expanded = expand_12_to_16(raw);
+                assert!(
+                    expanded >= previous,
+                    "signed 12-bit {signed} (raw {raw:#x}) expanded to {expanded}, breaking monotonicity after {previous}",
+                );
+                previous = expanded;
+            }
+        }
+
+        #[test]
+        fn compress_16_to_12_is_a_reasonable_inverse_of_expand_12_to_16() {
+            for sample in [-16000i16, -1000, -1, 0, 1, 1000, 16000] {
+                let raw = compress_16_to_12(sample);
+                let round_tripped = expand_12_to_16(raw);
+                assert!(
+                    (round_tripped as i32 - sample as i32).abs() <= 64,
+                    "compressing {sample} to 12-bit and back gave {round_tripped}, too far off",
+                );
+            }
+        }
+
+        /// ffmpeg's own independent decode of `handmade-pal-tone1k-32k12.dv`
+        /// (see the regeneration doc above) — the non-circular oracle for
+        /// this module's 12-bit path, since ffmpeg cannot *encode* 12-bit DV
+        /// to give us a from-spec fixture directly.
+        const HANDMADE_12BIT_DV: &[u8] =
+            include_bytes!("../../fixtures/handmade-pal-tone1k-32k12.dv");
+        const HANDMADE_12BIT_PCM: &[u8] =
+            include_bytes!("../../fixtures/handmade-pal-tone1k-32k12.pcm");
+
+        #[test]
+        fn handmade_12bit_fixture_matches_ffmpegs_independent_decode_pre_resample() {
+            let oracle: Vec<i16> = HANDMADE_12BIT_PCM
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                .collect();
+            let oracle_frames: Vec<&[i16]> =
+                oracle.chunks_exact(SAMPLE_COUNT * AUDIO_CHANNELS).collect();
+            assert_eq!(oracle_frames.len(), 3, "the fixture is 3 frames");
+
+            let frames: Vec<DvFrame> = HANDMADE_12BIT_DV
+                .chunks_exact(PAL_FRAME_BYTES)
+                .map(|f| DvFrame::new(f.to_vec()))
+                .collect();
+            assert_eq!(frames.len(), 3);
+
+            for (n, (frame, expected)) in frames.iter().zip(oracle_frames.iter()).enumerate() {
+                let audio = DifDvAudioDecoder.decode(frame);
+                assert_eq!(audio.frame_count(), SAMPLE_COUNT, "frame {n} pre-resample");
+                assert!(!audio.is_silent(), "frame {n}");
+
+                // Companding is lossy (both this decoder and ffmpeg's
+                // expand the same 12-bit codes, but the codes themselves
+                // came from this module's own nearest-match compressor) —
+                // exact code-for-code agreement, not sample-exact audio, is
+                // the bar here; the round-trip test above covers the curve
+                // itself.
+                assert_eq!(
+                    &audio.samples, expected,
+                    "frame {n} must decode the same 12-bit codes ffmpeg's independent reader does",
+                );
+            }
         }
     }
 }
