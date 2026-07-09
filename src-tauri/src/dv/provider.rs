@@ -14,11 +14,18 @@ use super::mock_source::MockDvSource;
 #[cfg(all(target_os = "windows", feature = "firewire-source"))]
 use super::firewire;
 
-/// The bundled synthetic DV clip, replayed by the mock source. Regenerate with
-/// `cargo run --example generate_fixture`; swap this file for a real capture to
-/// change footage without touching code.
+/// The bundled DV clip replayed by the mock source: a short real WinDV
+/// capture off an actual Mini DV tape (issue #14), transmuxed from its
+/// DV-AVI wrapper with `ffmpeg -c copy`. It carries real VAUX rec-date/
+/// rec-time, real audio, and real frame content, so it decodes through
+/// [`super::decoder::FullDvDecoder`]'s real DIF path rather than the
+/// synthetic one. The purely-synthetic clip (`fixtures/synthetic-pal.dv`,
+/// regenerated with `cargo run --example generate_fixture`) is kept
+/// alongside it — `dv::synth` still backs many decoder/audio unit tests
+/// directly and needs no hardware to regenerate. Swap this file for a
+/// different capture to change footage without touching code.
 #[cfg(feature = "mock-source")]
-static BUNDLED_FIXTURE: &[u8] = include_bytes!("../../fixtures/synthetic-pal.dv");
+static BUNDLED_FIXTURE: &[u8] = include_bytes!("../../fixtures/pal-sample.dv");
 
 /// Id of the bundled mock source within this provider's catalog.
 #[cfg(feature = "mock-source")]
@@ -42,7 +49,7 @@ impl DvSourceCatalog for DvSourceProvider {
         sources.push(DvSourceInfo {
             id: MOCK_SOURCE_ID.to_string(),
             name: "Mock DV source".to_string(),
-            detail: "Synthetic PAL fixture".to_string(),
+            detail: "Real PAL DV capture".to_string(),
         });
 
         sources
@@ -70,9 +77,22 @@ impl DvSourceCatalog for DvSourceProvider {
 #[cfg(all(test, feature = "mock-source", not(feature = "firewire-source")))]
 mod tests {
     use super::*;
-    use crate::dv::decoder::MinimalDvDecoder;
-    use crate::dv::synth::FIXTURE_FRAMES;
-    use crate::dv::{DvDecoder, DvSourceCatalog};
+    use crate::dv::decoder::FullDvDecoder;
+    use crate::dv::metadata::RecordedDatetime;
+    use crate::dv::{DvDecoder, DvSourceCatalog, VideoStandard};
+
+    /// The real capture's own recorded datetime (issue #14): whatever the
+    /// camcorder's clock actually held is what a real tape carries, unlike
+    /// the synthetic fixture's scripted value — this one happens to be the
+    /// clock's unset default rather than a real shoot date.
+    const BUNDLED_FIXTURE_RECORDED_DATETIME: RecordedDatetime = RecordedDatetime {
+        year: 2070,
+        month: 1,
+        day: 1,
+        hour: 0,
+        minute: 0,
+        second: 0,
+    };
 
     #[test]
     fn scan_detects_the_bundled_mock_source() {
@@ -85,7 +105,7 @@ mod tests {
         );
         assert_eq!(sources[0].id, "mock-fixture");
         assert_eq!(sources[0].name, "Mock DV source");
-        assert_eq!(sources[0].detail, "Synthetic PAL fixture");
+        assert_eq!(sources[0].detail, "Real PAL DV capture");
     }
 
     #[test]
@@ -99,11 +119,16 @@ mod tests {
         let crate::dv::DvSignal::Frame(first) = source.next_signal() else {
             panic!("fixture yields a first frame");
         };
-        let decoded = MinimalDvDecoder.decode(&first);
         assert_eq!(
-            &decoded.pixels[0..3],
-            &FIXTURE_FRAMES[0],
-            "the committed fixture must decode to the declared palette",
+            VideoStandard::from_dsf(first.as_bytes()),
+            Some(VideoStandard::Pal),
+            "the real capture is a PAL clip",
+        );
+        let decoded = FullDvDecoder.decode(&first);
+        assert_eq!(
+            (decoded.width, decoded.height),
+            (720, 576),
+            "a real PAL frame decodes to full PAL geometry",
         );
 
         assert!(
@@ -130,8 +155,8 @@ mod tests {
         };
         assert_eq!(
             crate::dv::metadata::extract_recorded_datetime(&first),
-            Some(crate::dv::synth::FIXTURE_RECORDED_DATETIME),
-            "the regenerated fixture must carry the design doc's cassette metadata",
+            Some(BUNDLED_FIXTURE_RECORDED_DATETIME),
+            "the real capture's genuine VAUX rec-date/rec-time must round-trip",
         );
     }
 }
