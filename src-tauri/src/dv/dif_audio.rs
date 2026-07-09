@@ -196,16 +196,53 @@ impl DvAudioDecoder for DifDvAudioDecoder {
             return silence();
         }
 
-        match as_pack.quant {
-            QUANT_16BIT_LINEAR => AudioFrame {
-                samples: decode_16bit(bytes, standard, &params, as_pack.sample_count),
-            },
-            QUANT_12BIT_NONLINEAR => AudioFrame {
-                samples: decode_12bit(bytes, standard, &params, as_pack.sample_count),
-            },
-            _ => silence(), // find_as_pack already rejects any other QU code.
+        let native = match as_pack.quant {
+            QUANT_16BIT_LINEAR => decode_16bit(bytes, standard, &params, as_pack.sample_count),
+            QUANT_12BIT_NONLINEAR => decode_12bit(bytes, standard, &params, as_pack.sample_count),
+            _ => return silence(), // find_as_pack already rejects any other QU code.
+        };
+
+        if as_pack.freq_index == 0 {
+            // Already 48 kHz (PAL's constant 1920, or NTSC's own per-frame
+            // count) — the returned frame's length follows the source as-is.
+            AudioFrame { samples: native }
+        } else {
+            let target = standard.audio_samples_per_frame();
+            AudioFrame {
+                samples: resample_stereo_linear(&native, as_pack.sample_count, target),
+            }
         }
     }
+}
+
+/// Linearly resamples interleaved-stereo `samples` (`in_frames` sample-frames)
+/// to `out_frames` sample-frames — 44.1 kHz and 32 kHz audio's route to the
+/// preview's fixed 48 kHz slot count. Quality is not the bar here (a per-frame
+/// linear interpolation, not a proper polyphase filter): only that pitch and
+/// non-silence survive resampling, per this module's doc.
+fn resample_stereo_linear(samples: &[i16], in_frames: usize, out_frames: usize) -> Vec<i16> {
+    if in_frames == 0 {
+        return vec![0i16; out_frames * AUDIO_CHANNELS];
+    }
+    let mut out = Vec::with_capacity(out_frames * AUDIO_CHANNELS);
+    for i in 0..out_frames {
+        // Maps output frame i onto the input's [0, in_frames-1] span so both
+        // endpoints line up exactly; a single input frame just repeats.
+        let pos = if in_frames == 1 || out_frames == 1 {
+            0.0
+        } else {
+            i as f64 * (in_frames - 1) as f64 / (out_frames - 1) as f64
+        };
+        let idx0 = pos.floor() as usize;
+        let idx1 = (idx0 + 1).min(in_frames - 1);
+        let frac = pos - idx0 as f64;
+        for ch in 0..AUDIO_CHANNELS {
+            let a = samples[idx0 * AUDIO_CHANNELS + ch] as f64;
+            let b = samples[idx1 * AUDIO_CHANNELS + ch] as f64;
+            out.push((a + (b - a) * frac).round() as i16);
+        }
+    }
+    out
 }
 
 /// Decodes one frame's worth of 12-bit-nonlinear audio (32 kHz, 2 stereo
@@ -423,6 +460,8 @@ mod tests {
         const NTSC_48K_DV: &[u8] = include_bytes!("../../fixtures/reference-ntsc-tone1k-48k.dv");
         const NTSC_48K_PCM: &[u8] = include_bytes!("../../fixtures/reference-ntsc-tone1k-48k.pcm");
         const PAL_RED_DV: &[u8] = include_bytes!("../../fixtures/reference-pal-red.dv");
+        const PAL_44K1_DV: &[u8] = include_bytes!("../../fixtures/reference-pal-tone1k-44k1.dv");
+        const PAL_32K_DV: &[u8] = include_bytes!("../../fixtures/reference-pal-tone1k-32k.dv");
 
         /// Reads an oracle .pcm (interleaved stereo s16 little-endian) into
         /// `i16` samples.
@@ -489,6 +528,60 @@ mod tests {
 
             assert_eq!(audio.frame_count(), 1920);
             assert!(!audio.is_silent(), "audio decoding must not depend on video content");
+        }
+
+        /// Zero-crossing frequency estimate of one channel of interleaved
+        /// stereo PCM sampled at 48 kHz.
+        fn estimated_hz(samples: &[i16]) -> f64 {
+            let left: Vec<i16> = samples.iter().step_by(2).copied().collect();
+            let crossings = left.windows(2).filter(|w| (w[0] < 0) != (w[1] < 0)).count();
+            crossings as f64 / 2.0 * 48_000.0 / left.len() as f64
+        }
+
+        fn peak(samples: &[i16]) -> i32 {
+            samples.iter().map(|&s| (s as i32).abs()).max().unwrap_or(0)
+        }
+
+        #[test]
+        fn a_44_1k_fixture_resamples_to_1920_samples_of_roughly_1khz_at_comparable_amplitude() {
+            let reference_peak =
+                peak(&DifDvAudioDecoder.decode(&frames_of(PAL_48K_DV, PAL_FRAME_BYTES).next().unwrap()).samples);
+
+            for frame in frames_of(PAL_44K1_DV, PAL_FRAME_BYTES) {
+                let audio = DifDvAudioDecoder.decode(&frame);
+
+                assert_eq!(audio.frame_count(), 1920);
+                assert!(!audio.is_silent());
+                let hz = estimated_hz(&audio.samples);
+                assert!((900.0..=1100.0).contains(&hz), "44.1k resampled tone estimated {hz} Hz");
+                let ratio = peak(&audio.samples) as f64 / reference_peak as f64;
+                assert!(
+                    (0.8..=1.2).contains(&ratio),
+                    "44.1k peak {} should be within ~20% of the 48k fixture's {reference_peak}",
+                    peak(&audio.samples),
+                );
+            }
+        }
+
+        #[test]
+        fn a_32k_fixture_resamples_to_1920_samples_of_roughly_1khz_at_comparable_amplitude() {
+            let reference_peak =
+                peak(&DifDvAudioDecoder.decode(&frames_of(PAL_48K_DV, PAL_FRAME_BYTES).next().unwrap()).samples);
+
+            for frame in frames_of(PAL_32K_DV, PAL_FRAME_BYTES) {
+                let audio = DifDvAudioDecoder.decode(&frame);
+
+                assert_eq!(audio.frame_count(), 1920);
+                assert!(!audio.is_silent());
+                let hz = estimated_hz(&audio.samples);
+                assert!((900.0..=1100.0).contains(&hz), "32k resampled tone estimated {hz} Hz");
+                let ratio = peak(&audio.samples) as f64 / reference_peak as f64;
+                assert!(
+                    (0.8..=1.2).contains(&ratio),
+                    "32k peak {} should be within ~20% of the 48k fixture's {reference_peak}",
+                    peak(&audio.samples),
+                );
+            }
         }
     }
 
@@ -632,15 +725,12 @@ mod tests {
 
         #[test]
         fn a_generated_frame_round_trips_through_this_modules_own_12bit_decoder() {
-            // Pre-resample: decode() doesn't yet resample 32 kHz up to the
-            // PAL 48 kHz slot count (that lands in a follow-up commit), so
-            // this only pins today's native-rate sample count.
             let clip = encode_clip(1, 1000.0, 16_000.0);
             let frame = DvFrame::new(clip);
 
             let audio = DifDvAudioDecoder.decode(&frame);
 
-            assert_eq!(audio.frame_count(), SAMPLE_COUNT, "32 kHz PAL locked audio is 1280 samples/frame");
+            assert_eq!(audio.frame_count(), 1920, "32 kHz resamples up to the PAL 48 kHz slot count");
             assert!(!audio.is_silent());
         }
 
@@ -705,21 +795,48 @@ mod tests {
             assert_eq!(frames.len(), 3);
 
             for (n, (frame, expected)) in frames.iter().zip(oracle_frames.iter()).enumerate() {
-                let audio = DifDvAudioDecoder.decode(frame);
-                assert_eq!(audio.frame_count(), SAMPLE_COUNT, "frame {n} pre-resample");
-                assert!(!audio.is_silent(), "frame {n}");
+                // Called pre-resample (bypassing DifDvAudioDecoder::decode,
+                // which now resamples 32 kHz up to 1920/frame) so this checks
+                // the 12-bit unshuffle/companding step in isolation, exactly
+                // where ffmpeg's oracle operates.
+                let standard = VideoStandard::Pal;
+                let params = standard_audio_params(standard);
+                let as_pack = find_as_pack(frame.as_bytes(), standard, &params)
+                    .unwrap_or_else(|| panic!("frame {n} must carry a valid AS pack"));
+                assert_eq!(as_pack.sample_count, SAMPLE_COUNT, "frame {n}");
 
-                // Companding is lossy (both this decoder and ffmpeg's
-                // expand the same 12-bit codes, but the codes themselves
-                // came from this module's own nearest-match compressor) —
-                // exact code-for-code agreement, not sample-exact audio, is
-                // the bar here; the round-trip test above covers the curve
+                let native = decode_12bit(frame.as_bytes(), standard, &params, as_pack.sample_count);
+                assert!(native.iter().any(|&s| s != 0), "frame {n}");
+
+                // Companding is lossy (both this decoder and ffmpeg expand
+                // the same 12-bit codes, but the codes themselves came from
+                // this module's own nearest-match compressor) — exact
+                // code-for-code agreement, not sample-exact audio, is the
+                // bar here; the round-trip test above covers the curve
                 // itself.
                 assert_eq!(
-                    &audio.samples, expected,
+                    &native, expected,
                     "frame {n} must decode the same 12-bit codes ffmpeg's independent reader does",
                 );
             }
+        }
+
+        #[test]
+        fn handmade_12bit_fixture_resamples_to_1920_samples_of_roughly_1khz() {
+            let frame = DvFrame::new(HANDMADE_12BIT_DV[..PAL_FRAME_BYTES].to_vec());
+
+            let audio = DifDvAudioDecoder.decode(&frame);
+
+            assert_eq!(audio.frame_count(), 1920);
+            assert!(!audio.is_silent());
+
+            let left: Vec<i16> = audio.samples.iter().step_by(2).copied().collect();
+            let crossings = left.windows(2).filter(|w| (w[0] < 0) != (w[1] < 0)).count();
+            let estimated_hz = crossings as f64 / 2.0 * 48_000.0 / 1920.0;
+            assert!(
+                (900.0..=1100.0).contains(&estimated_hz),
+                "resampled tone should stay near 1 kHz, estimated {estimated_hz} Hz",
+            );
         }
     }
 }
