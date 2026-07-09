@@ -304,7 +304,8 @@ fn conceal_errors(samples: &mut [i16], invalid: &[bool], sample_count: usize) {
 /// DIF sequences `0..dif_sequences/2`, mapped L = channel 1, R = channel 2 —
 /// is decoded; the second pair (the second half of the sequences) is dropped,
 /// matching this codebase's stereo-only [`AudioFrame`]. The wire value
-/// `0x800` is this mode's invalid-sample marker and decodes to silence.
+/// `0x800` is this mode's invalid-sample marker, concealed by
+/// [`conceal_errors`] like the 16-bit path's `0x8000`.
 fn decode_12bit(
     bytes: &[u8],
     standard: VideoStandard,
