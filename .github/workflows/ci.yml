@@ -45,6 +45,12 @@ jobs:
       - name: Rust tests, mock adapter (cargo test --features mock-source)
         run: cargo test --manifest-path src-tauri/Cargo.toml --features mock-source
 
+      # The Firewire adapter is Windows-only and feature-gated, so without
+      # this step no CI job even type-checks it (issue #27 rewrote it to
+      # capture raw DV; ADR-0008).
+      - name: Rust tests, all adapters (cargo test --features mock-source,firewire-source)
+        run: cargo test --manifest-path src-tauri/Cargo.toml --features mock-source,firewire-source
+
       - name: Build Windows app (tauri build)
         run: pnpm tauri build
 

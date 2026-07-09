@@ -1,10 +1,15 @@
 //! Decoding sits *above* the `DvSource` port (ADR-0002): a `DvDecoder` turns a
-//! raw [`DvFrame`] into displayable pixels. [`MinimalDvDecoder`] is the matched
-//! reader of the synthetic fixture layout in [`crate::dv::synth`]; a
-//! full-fidelity DV decoder can replace it behind the [`super::DvDecoder`] seam
-//! without touching the pipeline above.
+//! raw [`DvFrame`] into displayable pixels. Three decoders share this seam:
+//! [`MinimalDvDecoder`] is the matched reader of the synthetic fixture layout
+//! in [`crate::dv::synth`]; [`crate::dv::dif_video::DifDvVideoDecoder`] is the
+//! full-fidelity DV25 (VLC/IDCT) decoder for real DV (issue #27); and
+//! [`FullDvDecoder`] is the dispatcher the app actually wires (`lib.rs`'s
+//! `run`), routing each frame to whichever of the other two matches its
+//! payload so one decoder pair serves the mock source and any real adapter
+//! alike.
 
-use super::synth::{HEADER_SECTION_ID, PAYLOAD_COLOR_RANGE, PAYLOAD_MAGIC_RANGE, SYNTH_MAGIC};
+use super::dif_video::DifDvVideoDecoder;
+use super::synth::{self, HEADER_SECTION_ID, PAYLOAD_COLOR_RANGE, PAYLOAD_MAGIC_RANGE, SYNTH_MAGIC};
 use super::{DvDecoder, DvFrame, VideoStandard};
 
 /// A decoded RGB8 image, row-major, `pixels.len() == width * height * 3`.
@@ -32,62 +37,27 @@ impl RgbImage {
     }
 }
 
-/// Tag opening a [`DvFrame`] that carries **pre-decoded RGB pixels** instead of
-/// DV DIF blocks. Spike scaffolding for the Firewire adapter (issue #2): the
-/// DirectShow graph decodes DV in-graph with Windows' own DV codec, and the
-/// adapter emits ready pixels in this envelope because [`MinimalDvDecoder`]
-/// cannot decode real DV yet. A full in-Rust DV decoder retires this tag and
-/// restores ADR-0002's raw-DV emission for the real adapter.
-///
-/// Layout: `magic (4) · width u16-LE (2) · height u16-LE (2) · RGB8 pixels`.
-pub const PREDECODED_MAGIC: [u8; 4] = *b"RGB0";
-
-/// Header bytes in front of a pre-decoded frame's pixels.
-pub const PREDECODED_HEADER_BYTES: usize = 8;
-
-/// Wraps already-decoded RGB pixels in the pre-decoded frame envelope.
-pub fn encode_predecoded(image: &RgbImage) -> DvFrame {
-    let mut bytes = Vec::with_capacity(PREDECODED_HEADER_BYTES + image.pixels.len());
-    bytes.extend_from_slice(&PREDECODED_MAGIC);
-    bytes.extend_from_slice(&(image.width as u16).to_le_bytes());
-    bytes.extend_from_slice(&(image.height as u16).to_le_bytes());
-    bytes.extend_from_slice(&image.pixels);
-    DvFrame::new(bytes)
-}
-
-/// Unwraps a pre-decoded frame, or `None` when the envelope doesn't match.
-fn decode_predecoded(bytes: &[u8]) -> Option<RgbImage> {
-    if bytes.len() < PREDECODED_HEADER_BYTES || bytes[0..4] != PREDECODED_MAGIC {
-        return None;
-    }
-    let width = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
-    let height = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
-    let pixels = &bytes[PREDECODED_HEADER_BYTES..];
-    (pixels.len() == width * height * 3).then(|| RgbImage {
-        width,
-        height,
-        pixels: pixels.to_vec(),
-    })
+/// Whether `bytes` carries [`crate::dv::synth`]'s solid-color payload (a
+/// `SYNTH_MAGIC`-tagged header, specifically — not a `GAP_MAGIC` dropout,
+/// which has no color to read).
+fn has_synthetic_color(bytes: &[u8]) -> bool {
+    bytes.len() >= PAYLOAD_COLOR_RANGE.end
+        && bytes[0] == HEADER_SECTION_ID
+        && bytes[PAYLOAD_MAGIC_RANGE] == SYNTH_MAGIC
 }
 
 /// Decodes the synthetic fixture layout: reads sequence 0's solid color and
 /// paints a full frame at the standard's geometry (PAL 720×576, NTSC 720×480,
-/// classified by frame length). Pre-decoded envelopes ([`PREDECODED_MAGIC`])
-/// pass through as-is. Anything else decodes to black at its geometry, so a
-/// bad payload shows as black video, not a wrongly-shaped image.
+/// classified by frame length). Anything else — a dropout, real DV, garbage —
+/// decodes to black at its geometry, so a bad payload shows as black video,
+/// not a wrongly-shaped image.
 pub struct MinimalDvDecoder;
 
 impl DvDecoder for MinimalDvDecoder {
     fn decode(&self, frame: &DvFrame) -> RgbImage {
         let standard = VideoStandard::of_frame(frame).unwrap_or(VideoStandard::Pal);
         let bytes = frame.as_bytes();
-        if let Some(image) = decode_predecoded(bytes) {
-            return image;
-        }
-        let is_synthetic = bytes.len() >= PAYLOAD_COLOR_RANGE.end
-            && bytes[0] == HEADER_SECTION_ID
-            && bytes[PAYLOAD_MAGIC_RANGE] == SYNTH_MAGIC;
-        let color = if is_synthetic {
+        let color = if has_synthetic_color(bytes) {
             [
                 bytes[PAYLOAD_COLOR_RANGE.start],
                 bytes[PAYLOAD_COLOR_RANGE.start + 1],
@@ -100,34 +70,32 @@ impl DvDecoder for MinimalDvDecoder {
     }
 }
 
+/// The app-wired [`DvDecoder`] (issue #27): dispatches each frame to the
+/// decoder matching its payload rather than its source, so the mock source
+/// (still synthetic) and any real adapter (raw DV) are served by the same
+/// pair the app constructs once. A frame carrying
+/// [`crate::dv::synth`]'s fixture magic — [`SYNTH_MAGIC`] or `GAP_MAGIC`,
+/// [`synth::is_synthetic_frame`] — decodes via [`MinimalDvDecoder`], its
+/// matched reader; everything else — real DV, dropouts on a real tape,
+/// garbage — decodes via [`DifDvVideoDecoder`], the full DIF/VLC/IDCT
+/// decoder. See [`crate::dv::audio::FullDvAudioDecoder`] for the audio-side
+/// mirror of this same seam.
+pub struct FullDvDecoder;
+
+impl DvDecoder for FullDvDecoder {
+    fn decode(&self, frame: &DvFrame) -> RgbImage {
+        if synth::is_synthetic_frame(frame.as_bytes()) {
+            MinimalDvDecoder.decode(frame)
+        } else {
+            DifDvVideoDecoder.decode(frame)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dv::{synth, DvFrame, VideoStandard, NTSC_FRAME_BYTES, PAL_FRAME_BYTES};
-
-    #[test]
-    fn round_trips_a_predecoded_frame() {
-        let image = RgbImage::solid(4, 2, [10, 20, 30]);
-
-        let decoded = MinimalDvDecoder.decode(&encode_predecoded(&image));
-
-        assert_eq!(decoded, image, "pre-decoded pixels must pass through as-is");
-    }
-
-    #[test]
-    fn rejects_a_predecoded_frame_whose_size_disagrees_with_its_header() {
-        let image = RgbImage::solid(4, 2, [10, 20, 30]);
-        let mut bytes = encode_predecoded(&image).as_bytes().to_vec();
-        bytes.truncate(bytes.len() - 3); // one pixel short of the header's claim
-
-        let decoded = MinimalDvDecoder.decode(&DvFrame::new(bytes));
-
-        assert_eq!(
-            decoded,
-            RgbImage::solid(720, 576, [0, 0, 0]),
-            "a corrupt envelope falls back to the black frame, not a panic",
-        );
-    }
 
     #[test]
     fn decodes_a_synthetic_pal_frame_to_a_solid_625_line_image() {
@@ -168,5 +136,56 @@ mod tests {
         assert_eq!((ntsc.width, ntsc.height), (720, 480));
         assert!(pal.pixels.iter().all(|&b| b == 0), "unknown payloads render black");
         assert!(ntsc.pixels.iter().all(|&b| b == 0));
+    }
+
+    mod full_decoder_dispatch {
+        use super::*;
+
+        #[test]
+        fn a_synthetic_frame_decodes_exactly_as_the_minimal_decoder_would() {
+            let frame = synth::encode_frame(VideoStandard::Pal, [12, 34, 56]);
+
+            assert_eq!(
+                FullDvDecoder.decode(&frame),
+                MinimalDvDecoder.decode(&frame),
+                "a synthetic frame must take the same minimal path either way",
+            );
+        }
+
+        #[test]
+        fn a_reference_fixture_frame_decodes_via_the_dif_path() {
+            const PAL_RED: &[u8] = include_bytes!("../../fixtures/reference-pal-red.dv");
+            let frame = DvFrame::new(PAL_RED[..PAL_FRAME_BYTES].to_vec());
+
+            let image = FullDvDecoder.decode(&frame);
+
+            assert_eq!((image.width, image.height), (720, 576));
+            let reds: Vec<u8> = image.pixels.iter().step_by(3).copied().collect();
+            let mean_red = reds.iter().map(|&b| b as f64).sum::<f64>() / reds.len() as f64;
+            assert!(
+                mean_red > 200.0,
+                "a real DV fixture must decode through the DIF path, not black or synthetic",
+            );
+        }
+
+        #[test]
+        fn a_dropout_frame_stays_black() {
+            let frame = synth::encode_dropout(VideoStandard::Pal);
+
+            let image = FullDvDecoder.decode(&frame);
+
+            assert_eq!((image.width, image.height), (720, 576));
+            assert!(image.pixels.iter().all(|&b| b == 0), "a dropout frame renders black");
+        }
+
+        #[test]
+        fn a_torn_garbage_frame_stays_black_at_the_pal_fallback_geometry() {
+            let frame = DvFrame::new(vec![0xAAu8; 1000]);
+
+            let image = FullDvDecoder.decode(&frame);
+
+            assert_eq!((image.width, image.height), (720, 576));
+            assert!(image.pixels.iter().all(|&b| b == 0), "unrecognizable garbage renders black");
+        }
     }
 }

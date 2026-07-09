@@ -234,8 +234,8 @@ fn get_app_info() -> AppInfo {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let controller = PreviewController::new(
-        Box::new(dv::decoder::MinimalDvDecoder),
-        Box::new(dv::audio::MinimalDvAudioDecoder),
+        Box::new(dv::decoder::FullDvDecoder),
+        Box::new(dv::audio::FullDvAudioDecoder),
     );
     // Detect sources once at startup so the UI opens with the catalog's truth;
     // what the catalog contains is the build's concern (mock fixture with

@@ -283,9 +283,10 @@ impl PreviewController {
                 DvSignal::Frame(frame) => {
                     let image = pipeline.decoder.decode(&frame);
                     let audio = pipeline.audio_decoder.decode(&frame);
-                    // The decoded geometry outranks the raw byte length: it also
-                    // classifies pre-decoded envelopes (Firewire spike), whose
-                    // frame size matches no raw DV standard.
+                    // The decoded geometry outranks the raw byte length: it
+                    // stays correct even when a decoder falls back to a
+                    // default geometry for input whose own length classifies
+                    // as neither standard (see `VideoStandard::of_image`).
                     let standard = VideoStandard::of_image(&image)
                         .or_else(|| VideoStandard::of_frame(&frame))
                         .unwrap_or(VideoStandard::Pal);
@@ -857,22 +858,29 @@ mod tests {
     }
 
     #[test]
-    fn predecoded_frames_report_the_standard_of_their_decoded_geometry() {
-        // The Firewire spike adapter emits pre-decoded envelopes whose byte
-        // length matches no raw DV frame size; the decoded image's geometry
-        // is what declares the standard (NTSC here → NTSC pacing and label).
-        let ntsc_image = RgbImage::solid(720, 480, [10, 20, 30]);
-        let clip = crate::dv::decoder::encode_predecoded(&ntsc_image)
-            .as_bytes()
-            .to_vec();
-        struct PredecodedSource(Vec<u8>);
-        impl crate::dv::DvSource for PredecodedSource {
-            fn next_signal(&mut self) -> crate::dv::DvSignal {
-                crate::dv::DvSignal::Frame(crate::dv::DvFrame::new(self.0.clone()))
+    fn a_decoded_images_geometry_outranks_the_raw_frames_byte_length() {
+        // A decoder can paint any geometry regardless of what the raw frame's
+        // byte length would classify it as (e.g. it fell back to a default
+        // standard on undecodable input); the *decoded image's* geometry is
+        // what must declare the standard (NTSC here → NTSC pacing and label),
+        // per `VideoStandard::of_image`'s doc.
+        struct AlwaysNtscDecoder;
+        impl crate::dv::DvDecoder for AlwaysNtscDecoder {
+            fn decode(&self, _frame: &crate::dv::DvFrame) -> RgbImage {
+                RgbImage::solid(720, 480, [10, 20, 30])
             }
         }
-        let controller = new_controller();
-        controller.set_source(Box::new(PredecodedSource(clip)));
+        struct OddLengthSource;
+        impl crate::dv::DvSource for OddLengthSource {
+            fn next_signal(&mut self) -> crate::dv::DvSignal {
+                // A length that matches neither PAL's nor NTSC's raw frame
+                // size, so `VideoStandard::of_frame` alone would misclassify.
+                crate::dv::DvSignal::Frame(crate::dv::DvFrame::new(vec![0u8; 1000]))
+            }
+        }
+        let controller =
+            PreviewController::new(Box::new(AlwaysNtscDecoder), Box::new(MinimalDvAudioDecoder));
+        controller.set_source(Box::new(OddLengthSource));
         let ticket = controller.begin().expect("preview begins");
 
         match controller.next_event(&ticket) {
@@ -1280,5 +1288,100 @@ mod tests {
             !controller.is_running(),
             "a webview that closes during signal loss must release the stream, not leave it stuck running",
         );
+    }
+
+    /// Issue #27's acceptance criteria, agent-side: replays real DV through
+    /// the wired seam (`FullDvDecoder`/`FullDvAudioDecoder`, exactly what
+    /// `lib.rs` constructs) via `MockDvSource`, the same replay path a real
+    /// adapter's raw frames would take.
+    mod wired_dispatchers_replay_real_dv {
+        use super::*;
+        use crate::dv::audio::{FullDvAudioDecoder, AUDIO_CHANNELS};
+        use crate::dv::decoder::FullDvDecoder;
+        use crate::dv::PAL_FRAME_BYTES;
+
+        const PAL_TONE_DV: &[u8] = include_bytes!("../../fixtures/reference-pal-tone1k-48k.dv");
+        const PAL_TONE_PCM: &[u8] = include_bytes!("../../fixtures/reference-pal-tone1k-48k.pcm");
+
+        fn wired_controller() -> PreviewController {
+            PreviewController::new(Box::new(FullDvDecoder), Box::new(FullDvAudioDecoder))
+        }
+
+        fn mean_channel(rgb: &image::RgbImage, channel: usize) -> f64 {
+            let (w, h) = rgb.dimensions();
+            let sum: u64 = rgb.pixels().map(|p| p[channel] as u64).sum();
+            sum as f64 / (w as u64 * h as u64) as f64
+        }
+
+        #[test]
+        fn a_real_dv_fixture_replayed_through_mockdvsource_decodes_its_gray_video_and_1khz_audio() {
+            // reference-pal-tone1k-48k.dv is ffmpeg's `color=gray` PAL fixture,
+            // 4 frames, a 1 kHz 48 kHz tone (fixtures/generate-reference.sh).
+            assert_eq!(PAL_TONE_DV.len(), 4 * PAL_FRAME_BYTES, "fixture must be exactly 4 PAL frames");
+            let oracle: Vec<i16> = PAL_TONE_PCM[..1920 * AUDIO_CHANNELS * 2]
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                .collect();
+
+            let controller = wired_controller();
+            controller.set_source(Box::new(MockDvSource::from_bytes(PAL_TONE_DV.to_vec())));
+            let ticket = controller.begin().expect("preview begins");
+
+            for n in 0..4 {
+                match controller.next_event(&ticket) {
+                    PreviewEvent::Frame { jpeg, standard, audio } => {
+                        assert_eq!(standard, VideoStandard::Pal, "frame {n}");
+                        let rgb = image::load_from_memory(&jpeg).expect("valid JPEG").to_rgb8();
+                        assert_eq!(rgb.dimensions(), (720, 576), "frame {n}");
+                        for c in 0..3 {
+                            let mean = mean_channel(&rgb, c);
+                            assert!(
+                                (mean - 128.0).abs() <= 20.0,
+                                "frame {n} channel {c} mean {mean} too far from the fixture's gray",
+                            );
+                        }
+
+                        assert!(!audio.is_silent(), "frame {n} must carry the fixture's audible tone");
+                        if n == 0 {
+                            assert_eq!(
+                                audio.samples, oracle,
+                                "frame 0's decoded audio must match ffmpeg's oracle PCM exactly",
+                            );
+                        }
+                    }
+                    other => panic!("frame {n}: expected a frame, got {other:?}"),
+                }
+            }
+        }
+
+        #[test]
+        fn a_synthetic_mock_frame_through_the_same_wired_pair_still_yields_its_tone_and_color() {
+            // The dispatcher pair must leave the mock's synthetic behavior
+            // byte-identical: this is the same clip/assertions `controller()`
+            // exercises elsewhere in this module, just via the app-wired pair.
+            let tone = synth::SynthTone {
+                freq_hz: 500,
+                amplitude: 200,
+            };
+            let clip = synth::encode_frame_with_audio(VideoStandard::Pal, [200, 40, 40], tone)
+                .as_bytes()
+                .to_vec();
+            let controller = wired_controller();
+            controller.set_source(Box::new(MockDvSource::from_bytes(clip)));
+            let ticket = controller.begin().expect("preview begins");
+
+            match controller.next_event(&ticket) {
+                PreviewEvent::Frame { jpeg, standard, audio } => {
+                    assert_eq!(standard, VideoStandard::Pal);
+                    assert_close(top_left_pixel(&jpeg), [200, 40, 40]);
+                    assert_eq!(
+                        audio,
+                        crate::dv::audio::render_tone(tone, VideoStandard::Pal.audio_samples_per_frame()),
+                        "the mock's synthetic tone must still render exactly, unchanged by dispatch",
+                    );
+                }
+                other => panic!("expected a frame, got {other:?}"),
+            }
+        }
     }
 }

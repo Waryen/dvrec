@@ -1,10 +1,16 @@
 //! Preview audio: the mirror of video decoding for the DV preview path. A
 //! [`DvAudioDecoder`] turns a raw [`DvFrame`] into one frame-worth of PCM (an
-//! [`AudioFrame`]); [`MinimalDvAudioDecoder`] is the matched reader of the
-//! synthetic fixture's tone descriptor ([`crate::dv::synth`]), the audio analog
-//! of [`crate::dv::decoder::MinimalDvDecoder`]. The PCM crosses to the webview,
-//! which plays it and drives the L/R level meters (ADR-0007).
+//! [`AudioFrame`]). Three decoders share this seam, mirroring
+//! [`crate::dv::decoder`]'s video-side trio: [`MinimalDvAudioDecoder`] is the
+//! matched reader of the synthetic fixture's tone descriptor
+//! ([`crate::dv::synth`]); [`crate::dv::dif_audio::DifDvAudioDecoder`] is the
+//! full AAUX-parsing decoder for real DV (issue #27); and
+//! [`FullDvAudioDecoder`] is the dispatcher the app actually wires, routing
+//! each frame to whichever of the other two matches its payload. The PCM
+//! crosses to the webview, which plays it and drives the L/R level meters
+//! (ADR-0007).
 
+use super::dif_audio::DifDvAudioDecoder;
 use super::{synth, DvFrame, VideoStandard};
 
 /// Preview audio is 48 kHz, 16-bit, stereo on both DV standards.
@@ -59,9 +65,8 @@ pub trait DvAudioDecoder {
 }
 
 /// Renders the synthetic fixture's per-frame tone descriptor to PCM. Frames
-/// that carry no synthetic tone — dropouts, pre-decoded envelopes (the Firewire
-/// spike), raw DV — decode to silence, so a preview without real audio is quiet
-/// rather than noisy.
+/// that carry no synthetic tone — dropouts, real DV — decode to silence, so a
+/// preview without real audio is quiet rather than noisy.
 pub struct MinimalDvAudioDecoder;
 
 impl DvAudioDecoder for MinimalDvAudioDecoder {
@@ -71,6 +76,25 @@ impl DvAudioDecoder for MinimalDvAudioDecoder {
         match synth::read_tone(frame.as_bytes()) {
             Some(tone) => render_tone(tone, frame_count),
             None => AudioFrame::silent(frame_count),
+        }
+    }
+}
+
+/// The app-wired [`DvAudioDecoder`] (issue #27): dispatches each frame to the
+/// decoder matching its payload rather than its source — the audio-side
+/// mirror of [`crate::dv::decoder::FullDvDecoder`]. A frame carrying
+/// [`crate::dv::synth`]'s fixture magic ([`synth::is_synthetic_frame`])
+/// decodes via [`MinimalDvAudioDecoder`], its matched reader; everything
+/// else — real DV, dropouts on a real tape, garbage — decodes via
+/// [`DifDvAudioDecoder`], the full AAUX-parsing decoder.
+pub struct FullDvAudioDecoder;
+
+impl DvAudioDecoder for FullDvAudioDecoder {
+    fn decode(&self, frame: &DvFrame) -> AudioFrame {
+        if synth::is_synthetic_frame(frame.as_bytes()) {
+            MinimalDvAudioDecoder.decode(frame)
+        } else {
+            DifDvAudioDecoder.decode(frame)
         }
     }
 }
@@ -204,18 +228,6 @@ mod tests {
     }
 
     #[test]
-    fn decodes_a_predecoded_envelope_to_silence() {
-        // The Firewire spike's pre-decoded envelope declares no synthetic tone.
-        let image = crate::dv::decoder::RgbImage::solid(4, 2, [10, 20, 30]);
-        let frame = crate::dv::decoder::encode_predecoded(&image);
-
-        assert!(
-            MinimalDvAudioDecoder.decode(&frame).is_silent(),
-            "a pre-decoded frame has no synthetic audio to render",
-        );
-    }
-
-    #[test]
     fn to_le_bytes_lays_samples_out_little_endian() {
         let frame = AudioFrame {
             samples: vec![0x0102, -2],
@@ -226,5 +238,65 @@ mod tests {
             vec![0x02, 0x01, 0xFE, 0xFF],
             "each i16 sample serializes little-endian for the webview",
         );
+    }
+
+    mod full_decoder_dispatch {
+        use super::*;
+        use crate::dv::PAL_FRAME_BYTES;
+
+        #[test]
+        fn a_synthetic_frame_decodes_exactly_as_the_minimal_decoder_would() {
+            let frame = synth::encode_frame_with_audio(
+                VideoStandard::Pal,
+                [1, 2, 3],
+                SynthTone {
+                    freq_hz: 400,
+                    amplitude: 180,
+                },
+            );
+
+            assert_eq!(
+                FullDvAudioDecoder.decode(&frame),
+                MinimalDvAudioDecoder.decode(&frame),
+                "a synthetic frame must take the same minimal path either way",
+            );
+        }
+
+        #[test]
+        fn a_reference_fixture_frame_decodes_via_the_dif_path() {
+            const PAL_48K_DV: &[u8] = include_bytes!("../../fixtures/reference-pal-tone1k-48k.dv");
+            const PAL_48K_PCM: &[u8] = include_bytes!("../../fixtures/reference-pal-tone1k-48k.pcm");
+            let expected: Vec<i16> = PAL_48K_PCM[..1920 * AUDIO_CHANNELS * 2]
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                .collect();
+            let frame = DvFrame::new(PAL_48K_DV[..PAL_FRAME_BYTES].to_vec());
+
+            let audio = FullDvAudioDecoder.decode(&frame);
+
+            assert_eq!(audio.frame_count(), 1920);
+            assert!(!audio.is_silent(), "a real DV fixture must carry an audible decoded tone");
+            assert_eq!(
+                audio.samples, expected,
+                "a real fixture frame must decode via the DIF path, matching ffmpeg's oracle",
+            );
+        }
+
+        #[test]
+        fn a_dropout_frame_decodes_to_silence() {
+            let audio = FullDvAudioDecoder.decode(&synth::encode_dropout(VideoStandard::Pal));
+
+            assert!(audio.is_silent(), "a dropout frame carries no audio");
+            assert_eq!(audio.frame_count(), 1920);
+        }
+
+        #[test]
+        fn a_torn_garbage_frame_decodes_to_silence() {
+            let frame = DvFrame::new(vec![0xAAu8; 1000]);
+
+            let audio = FullDvAudioDecoder.decode(&frame);
+
+            assert!(audio.is_silent(), "unrecognizable garbage carries no audio");
+        }
     }
 }

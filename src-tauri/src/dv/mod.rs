@@ -3,6 +3,8 @@
 
 pub mod audio;
 pub mod decoder;
+pub mod dif_audio;
+pub mod dif_video;
 #[cfg(all(target_os = "windows", feature = "firewire-source"))]
 pub mod firewire;
 pub mod metadata;
@@ -126,9 +128,12 @@ impl VideoStandard {
         }
     }
 
-    /// Classifies a decoded image by its line count (576 → PAL, 480 → NTSC).
-    /// This is the truthful signal for pre-decoded frames (the Firewire spike
-    /// envelope), whose byte length matches no raw DV frame size.
+    /// Classifies a *decoded* image by its line count (576 → PAL, 480 →
+    /// NTSC): the direct source of truth for what a decoder actually painted,
+    /// independent of whether the raw frame's byte length was itself
+    /// recognized by [`Self::of_frame`]. `preview.rs` prefers this over the
+    /// raw frame's length so pacing and the UI's standard label always match
+    /// what's on screen.
     pub fn of_image(image: &decoder::RgbImage) -> Option<VideoStandard> {
         match image.height {
             576 => Some(VideoStandard::Pal),
@@ -229,9 +234,10 @@ pub trait DvSource {
     fn next_signal(&mut self) -> DvSignal;
 
     /// Drives the tape transport (issue #7). The default is a no-op, for
-    /// sources that do not model a moving tape — the pre-decoded Firewire spike
-    /// adapter drives its capture graph, not AV/C, so its real deck control is
-    /// a documented on-rig follow-up.
+    /// sources that do not model a moving tape — the Firewire adapter drives
+    /// its capture graph, not AV/C (it emits raw DV, per ADR-0008, but still
+    /// doesn't control the deck), so its real transport control is a
+    /// documented on-rig follow-up.
     fn transport(&mut self, _command: TransportCommand) {}
 
     /// The source's current transport state, reflected in the UI. Defaults to
