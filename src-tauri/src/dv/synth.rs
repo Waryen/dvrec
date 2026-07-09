@@ -139,8 +139,8 @@ fn encode_frame_bytes(standard: VideoStandard, color: [u8; 3], tone: SynthTone) 
 }
 
 /// Reads the audio tone a synthetic frame carries, or `None` when the frame
-/// declares no synthetic tone — a dropout, a pre-decoded envelope, or raw DV.
-/// A synthetic frame with a zero descriptor reads as [`SynthTone::SILENT`].
+/// declares no synthetic tone — a dropout or raw DV. A synthetic frame with a
+/// zero descriptor reads as [`SynthTone::SILENT`].
 pub fn read_tone(frame: &[u8]) -> Option<SynthTone> {
     if frame.len() <= PAYLOAD_TONE_AMP_OFFSET
         || frame[0] != HEADER_SECTION_ID
@@ -156,6 +156,20 @@ pub fn read_tone(frame: &[u8]) -> Option<SynthTone> {
         freq_hz,
         amplitude: frame[PAYLOAD_TONE_AMP_OFFSET],
     })
+}
+
+/// Whether `bytes` carries this module's synthetic-fixture magic at all — a
+/// solid-color [`SYNTH_MAGIC`] frame *or* a [`GAP_MAGIC`] dropout, either way
+/// not real DV. This is the shared routing predicate the app-wired decoder
+/// dispatchers ([`crate::dv::decoder::FullDvDecoder`],
+/// [`crate::dv::audio::FullDvAudioDecoder`]) use to send a frame to the
+/// minimal synthetic readers instead of the real DIF decoders; it is looser
+/// than [`read_tone`]'s own check (which only recognizes [`SYNTH_MAGIC`],
+/// since a dropout has no tone to read).
+pub fn is_synthetic_frame(bytes: &[u8]) -> bool {
+    bytes.len() >= PAYLOAD_MAGIC_RANGE.end
+        && bytes[0] == HEADER_SECTION_ID
+        && (bytes[PAYLOAD_MAGIC_RANGE] == SYNTH_MAGIC || bytes[PAYLOAD_MAGIC_RANGE] == GAP_MAGIC)
 }
 
 /// Encodes one synthetic dropout frame: a frame slot with no usable signal
@@ -404,6 +418,18 @@ mod tests {
                 "fixture frame {n} must carry the design doc's recorded datetime",
             );
         }
+    }
+
+    #[test]
+    fn is_synthetic_frame_recognizes_both_solid_color_and_dropout_frames() {
+        assert!(is_synthetic_frame(encode_frame(VideoStandard::Pal, [1, 2, 3]).as_bytes()));
+        assert!(is_synthetic_frame(encode_dropout(VideoStandard::Pal).as_bytes()));
+    }
+
+    #[test]
+    fn is_synthetic_frame_rejects_real_looking_dv_and_short_buffers() {
+        assert!(!is_synthetic_frame(&[0u8; PAL_FRAME_BYTES]), "an all-zero frame carries no fixture magic");
+        assert!(!is_synthetic_frame(&[0x1Fu8; 4]), "too short to hold the magic range");
     }
 
     #[test]
