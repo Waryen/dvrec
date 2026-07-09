@@ -3,6 +3,7 @@
 
 pub mod audio;
 pub mod decoder;
+pub mod dif_audio;
 #[cfg(all(target_os = "windows", feature = "firewire-source"))]
 pub mod firewire;
 pub mod metadata;
