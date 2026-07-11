@@ -220,6 +220,31 @@ pub enum TransportState {
     Rewinding,
 }
 
+/// Why a transport command did not take effect (issue #32): the source has no
+/// controllable transport at all, or the deck (or its driver) refused the
+/// command. Serialized to the UI as the IPC error string, so a press that
+/// never reached the mechanism reads as a failure — not as "Playing".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransportError {
+    /// The source has no controllable tape transport.
+    Unsupported,
+    /// The deck (or its driver) rejected the command.
+    Rejected(String),
+}
+
+impl std::fmt::Display for TransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TransportError::Unsupported => {
+                write!(f, "this source's tape transport cannot be controlled")
+            }
+            TransportError::Rejected(cause) => {
+                write!(f, "the deck rejected the transport command: {cause}")
+            }
+        }
+    }
+}
+
 /// The backend abstraction over a connected DV device: it emits raw DV frames
 /// and accepts AV/C transport commands (ADR-0002 — streaming and transport
 /// share one port because they are the same physical deck sharing one
@@ -233,12 +258,13 @@ pub trait DvSource {
     /// that disappears entirely is handled above, by the registry's rescan.
     fn next_signal(&mut self) -> DvSignal;
 
-    /// Drives the tape transport (issue #7). The default is a no-op, for
-    /// sources that do not model a moving tape — the Firewire adapter drives
-    /// its capture graph, not AV/C (it emits raw DV, per ADR-0008, but still
-    /// doesn't control the deck), so its real transport control is a
-    /// documented on-rig follow-up.
-    fn transport(&mut self, _command: TransportCommand) {}
+    /// Drives the tape transport (issue #7). The default *rejects* the
+    /// command: a source that does not deliver transport commands to a real
+    /// mechanism must say so rather than swallow them — silently accepting a
+    /// command the tape never sees is how issue #32 stayed invisible.
+    fn transport(&mut self, _command: TransportCommand) -> Result<(), TransportError> {
+        Err(TransportError::Unsupported)
+    }
 
     /// The source's current transport state, reflected in the UI. Defaults to
     /// [`TransportState::Stopped`] for sources that do not model transport.
@@ -325,6 +351,25 @@ mod tests {
         assert_eq!(VideoStandard::of_frame(&pal), Some(VideoStandard::Pal));
         assert_eq!(VideoStandard::of_frame(&ntsc), Some(VideoStandard::Ntsc));
         assert_eq!(VideoStandard::of_frame(&torn), None, "a torn frame is neither");
+    }
+
+    #[test]
+    fn a_source_without_transport_rejects_commands_instead_of_swallowing_them() {
+        // A source that implements only the streaming half of the port.
+        struct SignalOnly;
+        impl DvSource for SignalOnly {
+            fn next_signal(&mut self) -> DvSignal {
+                DvSignal::NoSignal
+            }
+        }
+        let mut source = SignalOnly;
+
+        assert_eq!(
+            source.transport(TransportCommand::Play),
+            Err(TransportError::Unsupported),
+            "issue #32: a command the mechanism never sees must fail, not no-op",
+        );
+        assert_eq!(source.transport_state(), TransportState::Stopped);
     }
 
     #[test]

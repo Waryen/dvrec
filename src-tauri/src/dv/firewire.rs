@@ -1,7 +1,9 @@
 //! Real Firewire (IEEE 1394) DV capture through a native DirectShow graph
 //! (ADR-0001), compiled in by `--features firewire-source`. Enumerates the
-//! AV/C camcorder that `msdv.sys` exposes, runs a capture graph, and hands
-//! raw DV frames to the decode/preview pipeline.
+//! AV/C camcorder that `msdv.sys` exposes, runs a capture graph, hands raw
+//! DV frames to the decode/preview pipeline, and drives the deck's tape
+//! transport through the capture filter's `IAMExtTransport` (issue #32) —
+//! msdv translates each mode change into the matching AV/C VCR command.
 //!
 //! ## Graph
 //!
@@ -51,7 +53,8 @@ use windows::core::{
 };
 use windows::Win32::Foundation::BOOL;
 use windows::Win32::Media::DirectShow::{
-    IBaseFilter, ICaptureGraphBuilder2, ICreateDevEnum, IGraphBuilder, IMediaControl,
+    IAMExtTransport, IBaseFilter, ICaptureGraphBuilder2, ICreateDevEnum, IGraphBuilder,
+    IMediaControl,
 };
 use windows::Win32::Media::MediaFoundation::{
     CLSID_CaptureGraphBuilder2, CLSID_FilterGraph, CLSID_SystemDeviceEnum,
@@ -63,7 +66,10 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED,
 };
 
-use super::{DvFrame, DvSignal, DvSource, DvSourceInfo, NTSC_FRAME_BYTES, PAL_FRAME_BYTES};
+use super::{
+    DvFrame, DvSignal, DvSource, DvSourceInfo, TransportCommand, TransportError, TransportState,
+    NTSC_FRAME_BYTES, PAL_FRAME_BYTES,
+};
 
 // The SampleGrabber / Null Renderer pair lives in qedit.dll, which the
 // Windows SDK metadata (and therefore windows-rs) does not describe, so their
@@ -89,6 +95,42 @@ const MEDIASUBTYPE_dvsd: GUID = GUID::from_u128(0x64737664_0000_0010_8000_00aa00
 /// decks from webcams inside the same "video input" category.
 const AVC_DEVICE_PATH_PREFIX: &str = r"\\?\avc#";
 
+// edevdefs.h's external-device transport modes are also absent from the
+// Windows SDK metadata, so the modes the UI drives are declared by hand
+// (issue #32). Values are `ED_BASE (0x1000) + 200…205`, unchanged since
+// DirectX Media 6; `msdv.sys` translates each into the matching AV/C VCR
+// transport command on the wire (ADR-0001).
+const ED_MODE_PLAY: i32 = 0x1000 + 200;
+const ED_MODE_STOP: i32 = 0x1000 + 201;
+/// "Freeze" is edevdefs.h's name for pause.
+const ED_MODE_FREEZE: i32 = 0x1000 + 202;
+const ED_MODE_FF: i32 = 0x1000 + 204;
+const ED_MODE_REW: i32 = 0x1000 + 205;
+
+/// The external-device transport mode each UI command drives the deck into.
+fn mode_of(command: TransportCommand) -> i32 {
+    match command {
+        TransportCommand::Play => ED_MODE_PLAY,
+        TransportCommand::Pause => ED_MODE_FREEZE,
+        TransportCommand::Stop => ED_MODE_STOP,
+        TransportCommand::FastForward => ED_MODE_FF,
+        TransportCommand::Rewind => ED_MODE_REW,
+    }
+}
+
+/// The transport state a deck-reported mode reads back as. Modes the UI does
+/// not model (record, step, shuttle, …) read as `Stopped` — the readout shows
+/// only states its buttons can produce, and never invents motion.
+fn state_of_mode(mode: i32) -> TransportState {
+    match mode {
+        ED_MODE_PLAY => TransportState::Playing,
+        ED_MODE_FREEZE => TransportState::Paused,
+        ED_MODE_FF => TransportState::FastForwarding,
+        ED_MODE_REW => TransportState::Rewinding,
+        _ => TransportState::Stopped,
+    }
+}
+
 /// The classic qedit.dll SampleGrabber interface, declared by hand for the
 /// same metadata reason as its CLSID above. Vtable order follows qedit.h
 /// (hence the module-level lint allowance for its PascalCase names); only the
@@ -110,6 +152,8 @@ enum Request {
     Scan(mpsc::Sender<Vec<DvSourceInfo>>),
     Open(String, mpsc::Sender<Option<u64>>),
     NextSignal(u64, mpsc::Sender<DvSignal>),
+    Transport(u64, TransportCommand, mpsc::Sender<Result<(), TransportError>>),
+    TransportState(u64, mpsc::Sender<TransportState>),
     Close(u64),
 }
 
@@ -169,6 +213,21 @@ fn serve(receiver: mpsc::Receiver<Request>) {
                     .map_or(DvSignal::NoSignal, GraphSource::next_signal);
                 let _ = reply.send(signal);
             }
+            Request::Transport(handle, command, reply) => {
+                // A closed (or never-opened) handle has no deck to drive —
+                // that is a rejection, never silent acceptance (issue #32).
+                let result = graphs.get_mut(&handle).map_or(
+                    Err(TransportError::Rejected("the source is closed".into())),
+                    |graph| graph.transport(command),
+                );
+                let _ = reply.send(result);
+            }
+            Request::TransportState(handle, reply) => {
+                let state = graphs
+                    .get(&handle)
+                    .map_or(TransportState::Stopped, GraphSource::transport_state);
+                let _ = reply.send(state);
+            }
             Request::Close(handle) => {
                 graphs.remove(&handle);
             }
@@ -211,6 +270,27 @@ impl DvSource for FirewireDvSource {
     /// responsive.
     fn next_signal(&mut self) -> DvSignal {
         round_trip(|reply| Request::NextSignal(self.handle, reply)).unwrap_or(DvSignal::NoSignal)
+    }
+
+    /// Drives the deck's tape transport over the graph's `IAMExtTransport`
+    /// (issue #32); the command crosses to the COM worker that owns the
+    /// interface. A failure — device without a controllable transport, driver
+    /// refusal, vanished worker — is reported, never swallowed: pretending a
+    /// command succeeded is exactly the bug this closes.
+    fn transport(&mut self, command: TransportCommand) -> Result<(), TransportError> {
+        round_trip(|reply| Request::Transport(self.handle, command, reply)).unwrap_or_else(|| {
+            Err(TransportError::Rejected(
+                "the capture worker is unavailable".into(),
+            ))
+        })
+    }
+
+    /// The transport mode the deck itself reports over `IAMExtTransport`,
+    /// translated to the UI's vocabulary — the readout reflects the deck, not
+    /// the last button pressed. `Stopped` when the deck cannot report.
+    fn transport_state(&self) -> TransportState {
+        round_trip(|reply| Request::TransportState(self.handle, reply))
+            .unwrap_or(TransportState::Stopped)
     }
 }
 
@@ -304,6 +384,11 @@ struct GraphSource {
     _graph: IGraphBuilder,
     control: IMediaControl,
     grabber: ISampleGrabber,
+    /// The device filter's external-transport interface — msdv's bridge to
+    /// the camcorder's AV/C VCR subunit (ADR-0001, issue #32). `None` when
+    /// the device does not expose one (then every transport command is
+    /// rejected as unsupported rather than silently dropped).
+    transport: Option<IAMExtTransport>,
 }
 
 impl GraphSource {
@@ -351,10 +436,16 @@ impl GraphSource {
             let control: IMediaControl = graph.cast()?;
             control.Run()?;
 
+            // The transport interface lives on the device filter itself, not
+            // the graph. Its absence is not an open error — the device still
+            // streams — it just means transport commands will be rejected.
+            let transport: Option<IAMExtTransport> = device.cast().ok();
+
             Ok(GraphSource {
                 _graph: graph,
                 control,
                 grabber,
+                transport,
             })
         }
     }
@@ -406,6 +497,31 @@ impl GraphSource {
             DvSignal::NoSignal
         }
     }
+
+    /// Sends one transport command to the deck as an external-device mode
+    /// change (issue #32), or reports why it could not: the device exposes no
+    /// transport interface, or the driver refused the mode. Success means
+    /// msdv accepted the mode and issues the AV/C command — the mechanism may
+    /// still take a moment to physically respond, which the state readout
+    /// (`transport_state`, polled by the UI) tracks from the deck's own
+    /// reports.
+    fn transport(&mut self, command: TransportCommand) -> Result<(), TransportError> {
+        let Some(transport) = &self.transport else {
+            return Err(TransportError::Unsupported);
+        };
+        unsafe { transport.SetMode(mode_of(command)) }
+            .map_err(|error| TransportError::Rejected(error.to_string()))
+    }
+
+    /// The transport mode the deck currently reports, in the UI's vocabulary.
+    /// A device without the interface, or a driver that cannot report a mode
+    /// right now, reads as `Stopped` — the least-claiming state.
+    fn transport_state(&self) -> TransportState {
+        self.transport
+            .as_ref()
+            .and_then(|transport| unsafe { transport.Mode() }.ok())
+            .map_or(TransportState::Stopped, state_of_mode)
+    }
 }
 
 impl Drop for GraphSource {
@@ -413,5 +529,46 @@ impl Drop for GraphSource {
         unsafe {
             let _ = self.control.Stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_each_command_to_its_external_device_mode() {
+        assert_eq!(mode_of(TransportCommand::Play), ED_MODE_PLAY);
+        assert_eq!(
+            mode_of(TransportCommand::Pause),
+            ED_MODE_FREEZE,
+            "edevdefs calls pause \"freeze\"",
+        );
+        assert_eq!(mode_of(TransportCommand::Stop), ED_MODE_STOP);
+        assert_eq!(mode_of(TransportCommand::FastForward), ED_MODE_FF);
+        assert_eq!(mode_of(TransportCommand::Rewind), ED_MODE_REW);
+    }
+
+    #[test]
+    fn every_command_round_trips_through_the_deck_reported_mode() {
+        // put_Mode then get_Mode must land the readout on the state the
+        // button meant — the mapping pair may not disagree with itself.
+        let cases = [
+            (TransportCommand::Play, TransportState::Playing),
+            (TransportCommand::Pause, TransportState::Paused),
+            (TransportCommand::Stop, TransportState::Stopped),
+            (TransportCommand::FastForward, TransportState::FastForwarding),
+            (TransportCommand::Rewind, TransportState::Rewinding),
+        ];
+        for (command, state) in cases {
+            assert_eq!(state_of_mode(mode_of(command)), state);
+        }
+    }
+
+    #[test]
+    fn an_unmodeled_mode_reads_as_stopped() {
+        const ED_MODE_RECORD: i32 = 0x1000 + 206;
+        assert_eq!(state_of_mode(ED_MODE_RECORD), TransportState::Stopped);
+        assert_eq!(state_of_mode(0), TransportState::Stopped);
     }
 }

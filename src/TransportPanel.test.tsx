@@ -116,6 +116,24 @@ describe("Transport panel", () => {
     ).toBeInTheDocument();
   });
 
+  it("keeps the readout on the deck's real state when the deck rejects a command", async () => {
+    // Issue #32's symptom was the inverse: a command the tape never saw read
+    // as "Playing". A rejection must leave the state untouched and explain.
+    invokeMock.mockResolvedValue("stopped");
+    render(<TransportPanel />);
+    await screen.findByText("Stopped");
+
+    invokeMock.mockRejectedValue(
+      "the deck rejected the transport command: E_FAIL",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+
+    expect(
+      await screen.findByText(/the deck rejected the transport command/),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Stopped")).toBeInTheDocument();
+  });
+
   it("reflects a backend-driven deck change (e.g. a recording pausing the tape)", async () => {
     // The deck starts playing; then a recording pause freezes the tape on the
     // backend without any click here. The poll must pick that up and show it.

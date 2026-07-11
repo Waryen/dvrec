@@ -2,7 +2,7 @@
 //! whole capture pipeline runs in dev/CI with no Firewire card (ADR-0002).
 
 use super::synth::{GAP_MAGIC, HEADER_SECTION_ID, PAYLOAD_MAGIC_RANGE};
-use super::{DvFrame, DvSignal, DvSource, TransportCommand, TransportState, VideoStandard};
+use super::{DvFrame, DvSignal, DvSource, TransportCommand, TransportError, TransportState, VideoStandard};
 
 /// Frames the tape jumps per poll while fast-forwarding / rewinding — faster
 /// than play's one-frame step, so the picture visibly races (best-effort
@@ -95,7 +95,7 @@ impl DvSource for MockDvSource {
         }
     }
 
-    fn transport(&mut self, command: TransportCommand) {
+    fn transport(&mut self, command: TransportCommand) -> Result<(), TransportError> {
         self.transport = match command {
             TransportCommand::Play => TransportState::Playing,
             TransportCommand::Pause => TransportState::Paused,
@@ -103,6 +103,7 @@ impl DvSource for MockDvSource {
             TransportCommand::FastForward => TransportState::FastForwarding,
             TransportCommand::Rewind => TransportState::Rewinding,
         };
+        Ok(())
     }
 
     fn transport_state(&self) -> TransportState {
@@ -233,7 +234,9 @@ mod tests {
     fn stop_parks_the_deck_and_reports_no_signal() {
         let mut source = five_frame_source();
 
-        source.transport(TransportCommand::Stop);
+        source
+            .transport(TransportCommand::Stop)
+            .expect("the mock accepts every transport command");
 
         assert_eq!(source.transport_state(), TransportState::Stopped);
         assert_eq!(
@@ -250,7 +253,9 @@ mod tests {
         assert_eq!(frame_color(source.next_signal()), [0, 0, 0]);
         assert_eq!(frame_color(source.next_signal()), [1, 1, 1]);
 
-        source.transport(TransportCommand::Pause);
+        source
+            .transport(TransportCommand::Pause)
+            .expect("the mock accepts every transport command");
         assert_eq!(source.transport_state(), TransportState::Paused);
         assert_eq!(
             frame_color(source.next_signal()),
@@ -263,7 +268,9 @@ mod tests {
             "a held pause keeps showing the same still",
         );
 
-        source.transport(TransportCommand::Play);
+        source
+            .transport(TransportCommand::Play)
+            .expect("the mock accepts every transport command");
         assert_eq!(
             frame_color(source.next_signal()),
             [2, 2, 2],
@@ -276,7 +283,9 @@ mod tests {
         let mut source = five_frame_source();
         assert_eq!(frame_color(source.next_signal()), [0, 0, 0]);
 
-        source.transport(TransportCommand::FastForward);
+        source
+            .transport(TransportCommand::FastForward)
+            .expect("the mock accepts every transport command");
 
         assert_eq!(source.transport_state(), TransportState::FastForwarding);
         assert_eq!(
@@ -298,12 +307,18 @@ mod tests {
         for _ in 0..5 {
             source.next_signal();
         }
-        source.transport(TransportCommand::Play);
+        source
+            .transport(TransportCommand::Play)
+            .expect("the mock accepts every transport command");
         assert_eq!(frame_color(source.next_signal()), [0, 0, 0]);
-        source.transport(TransportCommand::FastForward);
+        source
+            .transport(TransportCommand::FastForward)
+            .expect("the mock accepts every transport command");
         assert_eq!(frame_color(source.next_signal()), [3, 3, 3]);
 
-        source.transport(TransportCommand::Rewind);
+        source
+            .transport(TransportCommand::Rewind)
+            .expect("the mock accepts every transport command");
 
         assert_eq!(source.transport_state(), TransportState::Rewinding);
         assert_eq!(
@@ -319,10 +334,14 @@ mod tests {
         assert_eq!(frame_color(source.next_signal()), [0, 0, 0]);
         assert_eq!(frame_color(source.next_signal()), [1, 1, 1]);
 
-        source.transport(TransportCommand::Stop);
+        source
+            .transport(TransportCommand::Stop)
+            .expect("the mock accepts every transport command");
         assert_eq!(source.next_signal(), DvSignal::NoSignal);
 
-        source.transport(TransportCommand::Play);
+        source
+            .transport(TransportCommand::Play)
+            .expect("the mock accepts every transport command");
         assert_eq!(
             frame_color(source.next_signal()),
             [2, 2, 2],
