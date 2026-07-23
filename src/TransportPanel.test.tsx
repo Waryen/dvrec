@@ -159,6 +159,47 @@ describe("Transport panel", () => {
       vi.useRealTimers();
     }
   });
+
+  describe("audio meters (control bar)", () => {
+    // The preview panel owns the audio channel and reports levels up via a
+    // callback; the control bar (this component) just renders whatever
+    // levels prop it's given.
+    it("renders silent meters by default", async () => {
+      invokeMock.mockResolvedValue("stopped");
+      render(<TransportPanel />);
+      await screen.findByText("Stopped");
+
+      expect(
+        screen.getByRole("meter", { name: /L audio level/i }),
+      ).toHaveAttribute("aria-valuenow", "0");
+      expect(
+        screen.getByRole("meter", { name: /R audio level/i }),
+      ).toHaveAttribute("aria-valuenow", "0");
+    });
+
+    it("reflects the levels prop on the L/R meters", async () => {
+      invokeMock.mockResolvedValue("playing");
+      render(<TransportPanel levels={{ left: 0.5, right: 0.25 }} />);
+      await screen.findByText("Playing");
+
+      expect(
+        screen.getByRole("meter", { name: /L audio level/i }),
+      ).toHaveAttribute("aria-valuenow", "50");
+      expect(
+        screen.getByRole("meter", { name: /R audio level/i }),
+      ).toHaveAttribute("aria-valuenow", "25");
+    });
+
+    it("falls back to idle-level meters when both channels are silent", async () => {
+      invokeMock.mockResolvedValue("playing");
+      render(<TransportPanel levels={{ left: 0, right: 0 }} />);
+      await screen.findByText("Playing");
+
+      expect(
+        screen.getByRole("meter", { name: /L audio level/i }),
+      ).toHaveAttribute("aria-valuenow", "0");
+    });
+  });
 });
 
 type TransportStateValue =

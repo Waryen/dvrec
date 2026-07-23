@@ -64,8 +64,11 @@ describe("Preview panel", () => {
     URL.revokeObjectURL = vi.fn();
   });
 
-  it("shows the live-preview header and a NO SIGNAL surface before starting", () => {
+  it("shows the live-preview header and a NO SIGNAL surface before starting", async () => {
     render(<PreviewPanel />);
+    // Flush the background cassette_metadata poll (used for the preview
+    // overlay's date stamp) so it doesn't resolve after this test returns.
+    await act(async () => {});
 
     expect(screen.getByText("LIVE PREVIEW")).toBeInTheDocument();
     expect(screen.getByText("DV stream · 720 × 576")).toBeInTheDocument();
@@ -93,6 +96,22 @@ describe("Preview panel", () => {
     const img = await screen.findByRole("img", { name: /live preview/i });
     expect(img).toHaveAttribute("src", "blob:mock-frame");
     expect(screen.queryByText("NO SIGNAL")).toBeNull();
+  });
+
+  it("mirrors the deck's real transport state in the overlay status pill", async () => {
+    // The overlay's status pill (design's `ovStatus`) reflects TransportPanel's
+    // authority — transport_state — polled read-only here, not a fixed label.
+    invokeMock.mockImplementation((command: unknown) =>
+      command === "transport_state"
+        ? Promise.resolve("rewinding")
+        : Promise.resolve(undefined),
+    );
+    render(<PreviewPanel />);
+    await startStreaming();
+    pushFrame();
+    await screen.findByRole("img", { name: /live preview/i });
+
+    expect(await screen.findByText("Rewind")).toBeInTheDocument();
   });
 
   it("updates the format readout from the stream's signal status", async () => {
@@ -166,8 +185,14 @@ describe("Preview panel", () => {
   });
 
   it("surfaces a start failure instead of pretending to stream", async () => {
-    invokeMock.mockRejectedValueOnce(
-      "no DV source selected — scan for sources and select one",
+    // Routed by command (rather than mockRejectedValueOnce) because the panel
+    // also polls cassette_metadata in the background for its overlay date —
+    // a blind "reject the next call" would catch that poll instead of
+    // start_preview.
+    invokeMock.mockImplementation((command: unknown) =>
+      command === "start_preview"
+        ? Promise.reject("no DV source selected — scan for sources and select one")
+        : Promise.resolve(undefined),
     );
     render(<PreviewPanel />);
 
@@ -222,8 +247,12 @@ describe("Preview panel", () => {
     expect(screen.getByRole("button", { name: /stop preview/i })).toBeEnabled();
   });
 
-  it("opens an audio channel and drives the L/R meters from received PCM", async () => {
-    render(<PreviewPanel />);
+  it("opens an audio channel and reports L/R peak levels via onLevelsChange", async () => {
+    // The meters themselves render in the control bar (TransportPanel), fed by
+    // this callback — see TransportPanel.test.tsx for the rendered-meter
+    // assertions.
+    const onLevelsChange = vi.fn();
+    render(<PreviewPanel onLevelsChange={onLevelsChange} />);
 
     await startStreaming();
 
@@ -236,34 +265,27 @@ describe("Preview panel", () => {
     // A PCM chunk peaking at half-scale left, quarter-scale right.
     pushAudio(pcm(16384, 8192));
 
-    expect(
-      screen.getByRole("meter", { name: /L audio level/i }),
-    ).toHaveAttribute("aria-valuenow", "50");
-    expect(
-      screen.getByRole("meter", { name: /R audio level/i }),
-    ).toHaveAttribute("aria-valuenow", "25");
+    expect(onLevelsChange).toHaveBeenLastCalledWith({ left: 0.5, right: 0.25 });
   });
 
-  it("falls the meters back to zero when the signal is lost", async () => {
-    render(<PreviewPanel />);
+  it("reports silence via onLevelsChange when the signal is lost", async () => {
+    const onLevelsChange = vi.fn();
+    render(<PreviewPanel onLevelsChange={onLevelsChange} />);
     await startStreaming();
     pushAudio(pcm(32767, 32767));
-    expect(
-      screen.getByRole("meter", { name: /L audio level/i }),
-    ).toHaveAttribute("aria-valuenow", "100");
+    expect(onLevelsChange).toHaveBeenLastCalledWith({
+      left: 32767 / 32768,
+      right: 32767 / 32768,
+    });
 
     pushStatus({ state: "noSignal" });
 
-    expect(
-      screen.getByRole("meter", { name: /L audio level/i }),
-    ).toHaveAttribute("aria-valuenow", "0");
-    expect(
-      screen.getByRole("meter", { name: /R audio level/i }),
-    ).toHaveAttribute("aria-valuenow", "0");
+    expect(onLevelsChange).toHaveBeenLastCalledWith({ left: 0, right: 0 });
   });
 
   it("toggles the mute control", async () => {
     render(<PreviewPanel />);
+    await act(async () => {}); // flush the background cassette_metadata poll
 
     const mute = screen.getByRole("button", { name: /mute/i });
     expect(mute).toHaveAttribute("aria-pressed", "false");

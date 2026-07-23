@@ -474,11 +474,13 @@ describe("Record panel", () => {
   });
 
   describe("recording duration counter (issue #10)", () => {
-    it("hides the duration counter while idle", async () => {
+    it("shows the duration counter at 00:00:00 while idle (mockup shows it always)", async () => {
       render(<RecordPanel />);
 
       await screen.findByText("READY");
-      expect(screen.queryByLabelText(/recording duration/i)).toBeNull();
+      expect(screen.getByLabelText(/recording duration/i)).toHaveTextContent(
+        "00:00:00",
+      );
     });
 
     it("shows 00:00:00 on start, then grows as polled snapshots report increasing recordedMs", async () => {

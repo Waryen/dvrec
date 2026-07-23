@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { AudioLevels, SILENT_LEVELS } from "./previewAudio";
+import { TransportState } from "./transportState";
 
 /// Camera transport controls (issue #7): drives the active source's tape deck
 /// over AV/C. Rewind, a play/pause toggle, stop and fast-forward each issue a
@@ -15,13 +17,10 @@ import { invoke } from "@tauri-apps/api/core";
 /// #9 and #33). So the backend state is the authority — a modest poll re-reads
 /// it, so a deck the recording moved (or a source selected after mount) is
 /// reflected here rather than showing a stale state.
-
-type TransportState =
-  | "playing"
-  | "paused"
-  | "stopped"
-  | "fastForwarding"
-  | "rewinding";
+///
+/// The mockup's control bar also carries the stereo L/R audio meters — the
+/// panel renders them from the `levels` prop the preview panel reports,
+/// rather than owning any audio state itself.
 
 type TransportCommand = "play" | "pause" | "stop" | "fastForward" | "rewind";
 
@@ -33,7 +32,12 @@ const STATE_LABEL: Record<TransportState, string> = {
   rewinding: "Rewinding",
 };
 
-function TransportPanel() {
+interface TransportPanelProps {
+  /** Current L/R peak audio levels (0.0 – 1.0), reported by the preview panel. */
+  levels?: AudioLevels;
+}
+
+function TransportPanel({ levels = SILENT_LEVELS }: TransportPanelProps) {
   // null until known: the deck reports no state until a source is selected.
   const [state, setState] = useState<TransportState | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -70,15 +74,16 @@ function TransportPanel() {
   const playing = state === "playing";
   // The primary button is a single play/pause toggle, like the design's ▶/❚❚.
   const primaryCommand: TransportCommand = playing ? "pause" : "play";
+  const audioActive = levels.left > 0 || levels.right > 0;
 
   return (
-    <section className="transport-panel" aria-label="Tape transport">
-      <header className="transport-header">
-        <span className="transport-title">TAPE POSITION</span>
-        <span className="transport-state" aria-live="polite">
+    <section className="control-bar" aria-label="Tape transport">
+      <div className="control-bar-position">
+        <span className="control-bar-position-label">TAPE POSITION</span>
+        <span className="control-bar-position-value" aria-live="polite">
           {hasSource ? STATE_LABEL[state] : "No source"}
         </span>
-      </header>
+      </div>
       <div className="transport-controls">
         <button
           type="button"
@@ -120,6 +125,35 @@ function TransportPanel() {
         >
           ▶▶
         </button>
+      </div>
+      <div className="control-bar-meters">
+        {(["left", "right"] as const).map((channel) => {
+          const percent = Math.round(levels[channel] * 100);
+          const label = channel === "left" ? "L" : "R";
+          return (
+            <div className="meter" key={channel}>
+              {label === "L" && <span className="meter-label">L</span>}
+              <div
+                className="meter-track"
+                role="meter"
+                aria-label={`${label} audio level`}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={percent}
+              >
+                <div
+                  className={
+                    audioActive
+                      ? "meter-fill meter-fill-active"
+                      : "meter-fill meter-fill-idle"
+                  }
+                  style={audioActive ? { height: `${percent}%` } : undefined}
+                />
+              </div>
+              {label === "R" && <span className="meter-label">R</span>}
+            </div>
+          );
+        })}
       </div>
       {!hasSource && (
         <p className="transport-hint">Select a source to control its tape.</p>

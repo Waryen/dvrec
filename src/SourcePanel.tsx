@@ -17,6 +17,16 @@ interface SourcesSnapshot {
   activeId: string | null;
 }
 
+function SourceIcon() {
+  return (
+    <div className="source-icon" aria-hidden="true">
+      <span className="source-icon-lens source-icon-lens-left" />
+      <span className="source-icon-lens source-icon-lens-right" />
+      <span className="source-icon-slot" />
+    </div>
+  );
+}
+
 function SourcePanel() {
   const [snapshot, setSnapshot] = useState<SourcesSnapshot>({
     sources: [],
@@ -60,7 +70,12 @@ function SourcePanel() {
           onClick={scan}
           disabled={scanning}
         >
-          ⟳ Scan
+          {scanning ? (
+            <span className="source-scan-spinner" aria-hidden="true" />
+          ) : (
+            <span aria-hidden="true">⟳</span>
+          )}
+          Scan
         </button>
       </header>
       {snapshot.sources.length === 0 ? (
@@ -86,9 +101,16 @@ function SourcePanel() {
                 className={active ? "source-item active" : "source-item"}
                 onClick={() => select(source.id)}
               >
-                <span className="source-name">{source.name}</span>
-                <span className="source-detail">{source.detail}</span>
-                {active && <span className="source-check">✓</span>}
+                <SourceIcon />
+                <div className="source-text">
+                  <span className="source-name">{source.name}</span>
+                  <span className="source-detail">{source.detail}</span>
+                </div>
+                {active && (
+                  <span className="source-check" aria-hidden="true">
+                    ✓
+                  </span>
+                )}
               </li>
             );
           })}
