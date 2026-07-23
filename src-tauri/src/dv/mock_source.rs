@@ -23,6 +23,10 @@ pub struct MockDvSource {
     showing: usize,
     standard: VideoStandard,
     transport: TransportState,
+    /// When `true`, playing past the last frame loops back to the start
+    /// (`looping`); when `false` (the default), the deck stops itself, as a
+    /// real deck does at the end of the tape (issue #36).
+    loop_at_end: bool,
 }
 
 impl MockDvSource {
@@ -30,8 +34,23 @@ impl MockDvSource {
     /// its standard in its DIF-sequence-flag, as real DV does; a clip too
     /// short to say defaults to PAL (it can only ever report signal loss). The
     /// deck starts *playing*, so a selected source previews its footage
-    /// immediately, as it did before transport control existed.
+    /// immediately, as it did before transport control existed. Playing past
+    /// the last frame stops the deck, as a real deck does at the end of the
+    /// tape (issue #36) — use [`MockDvSource::looping`] for a source that must
+    /// feed an endless stream.
     pub fn from_bytes(clip: Vec<u8>) -> Self {
+        Self::build(clip, false)
+    }
+
+    /// Like [`MockDvSource::from_bytes`], but the clip loops back to its first
+    /// frame past the last one instead of stopping — an endless stream, for
+    /// tests that pace or record more frames than a short clip holds (they care
+    /// about a continuous source, not about end-of-tape behavior).
+    pub fn looping(clip: Vec<u8>) -> Self {
+        Self::build(clip, true)
+    }
+
+    fn build(clip: Vec<u8>, loop_at_end: bool) -> Self {
         let standard = VideoStandard::from_dsf(&clip).unwrap_or(VideoStandard::Pal);
         MockDvSource {
             clip,
@@ -39,6 +58,7 @@ impl MockDvSource {
             showing: 0,
             standard,
             transport: TransportState::Playing,
+            loop_at_end,
         }
     }
 
@@ -60,11 +80,13 @@ impl MockDvSource {
     }
 
     /// Parks the read head on `index`: it is the frame now showing, and the
-    /// one `play` resumes from.
+    /// one `play` resumes from. `next` advances past `index` without wrapping —
+    /// a real deck runs off the end of the tape and stops rather than looping
+    /// back to the start (issue #36); the [`TransportState::Playing`] arm treats
+    /// `next` past the last frame as end of tape.
     fn park_on(&mut self, index: usize) -> DvSignal {
-        let count = self.frame_count();
         self.showing = index;
-        self.next = (index + 1) % count;
+        self.next = index + 1;
         self.frame_at(index)
     }
 }
@@ -82,8 +104,24 @@ impl DvSource for MockDvSource {
             TransportState::Stopped => DvSignal::NoSignal,
             // Freeze: re-show the current frame without advancing.
             TransportState::Paused => self.frame_at(self.showing),
-            // Play one frame, then loop for continuous preview.
-            TransportState::Playing => self.park_on(self.next),
+            // Play one frame. Past the last frame a `looping` source wraps back
+            // to the start for an endless stream; a default source stops itself,
+            // as a real deck does at the end of the tape (issue #36). Stopping
+            // parks the read head at the end, so `play` after it resumes from
+            // there (nothing more to show), matching a deck sitting at end of
+            // tape.
+            TransportState::Playing => {
+                if self.next >= count {
+                    if self.loop_at_end {
+                        self.park_on(0)
+                    } else {
+                        self.transport = TransportState::Stopped;
+                        DvSignal::NoSignal
+                    }
+                } else {
+                    self.park_on(self.next)
+                }
+            }
             // Shuttle forward, clamped at the last frame (end of tape).
             TransportState::FastForwarding => {
                 self.park_on((self.showing + SHUTTLE_FRAMES_PER_POLL).min(count - 1))
@@ -158,17 +196,30 @@ mod tests {
     }
 
     #[test]
-    fn replays_from_the_start_after_the_last_frame() {
+    fn stops_the_deck_at_the_end_of_the_tape() {
+        // Issue #36: a real deck runs off the end of the tape and stops itself,
+        // rather than looping back to the first frame. The last frame stays
+        // showing; the next poll parks the deck as Stopped.
         let clip = synth::clip(VideoStandard::Pal, &[[7, 7, 7], [9, 9, 9]]);
         let mut source = MockDvSource::from_bytes(clip);
 
-        source.next_signal();
-        source.next_signal();
+        assert_eq!(frame_color(source.next_signal()), [7, 7, 7]);
+        assert_eq!(frame_color(source.next_signal()), [9, 9, 9]);
 
         assert_eq!(
-            frame_color(source.next_signal()),
-            [7, 7, 7],
-            "the clip loops back to its first frame",
+            source.next_signal(),
+            DvSignal::NoSignal,
+            "past the last frame the deck stops itself, it does not loop",
+        );
+        assert_eq!(
+            source.transport_state(),
+            TransportState::Stopped,
+            "reaching the end of the tape parks the deck as stopped",
+        );
+        assert_eq!(
+            source.next_signal(),
+            DvSignal::NoSignal,
+            "a deck stopped at end of tape stays stopped",
         );
     }
 
@@ -303,18 +354,17 @@ mod tests {
     #[test]
     fn rewind_shuttles_the_read_position_back() {
         let mut source = five_frame_source();
-        // Play up to the last frame so there is tape to wind back through.
-        for _ in 0..5 {
-            source.next_signal();
-        }
-        source
-            .transport(TransportCommand::Play)
-            .expect("the mock accepts every transport command");
-        assert_eq!(frame_color(source.next_signal()), [0, 0, 0]);
+        // Fast-forward toward the end so there is tape to wind back through
+        // (playing to the end would stop the deck — issue #36).
         source
             .transport(TransportCommand::FastForward)
             .expect("the mock accepts every transport command");
         assert_eq!(frame_color(source.next_signal()), [3, 3, 3]);
+        assert_eq!(
+            frame_color(source.next_signal()),
+            [4, 4, 4],
+            "fast-forward clamps at the last frame",
+        );
 
         source
             .transport(TransportCommand::Rewind)
@@ -323,8 +373,8 @@ mod tests {
         assert_eq!(source.transport_state(), TransportState::Rewinding);
         assert_eq!(
             frame_color(source.next_signal()),
-            [0, 0, 0],
-            "rewind jumps back toward the start, clamped at the first frame",
+            [1, 1, 1],
+            "rewind jumps back toward the start (from the last frame, by the shuttle step)",
         );
     }
 

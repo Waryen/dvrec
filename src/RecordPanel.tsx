@@ -24,10 +24,15 @@ import { open } from "@tauri-apps/plugin-dialog";
 
 type RecordingStatus = "idle" | "recording" | "paused";
 
+/// Why a recording stopped (issue #36): the user asked for it (or a backend
+/// teardown), versus the deck reaching the end of the tape and stopping itself.
+/// Absent on older events / a plain stop, treated as `manual`.
+type StopReason = "manual" | "endOfTape";
+
 type RecordingStatusEvent =
   | { state: "recording"; path: string }
   | { state: "paused"; path: string }
-  | { state: "stopped"; path: string }
+  | { state: "stopped"; path: string; reason?: StopReason }
   | { state: "error"; message: string };
 
 interface RecordingSnapshot {
@@ -54,6 +59,10 @@ function RecordPanel() {
   const [format, setFormat] = useState("mp4");
   const [status, setStatus] = useState<RecordingStatus>("idle");
   const [savedPath, setSavedPath] = useState<string | null>(null);
+  // Whether the last saved recording ended because the deck reached the end of
+  // the tape (issue #36), so the confirmation reads "Tape ended — recording
+  // saved" instead of the plain "Saved as".
+  const [endedAtTape, setEndedAtTape] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // The recorded duration so far (issue #10), driven entirely by the backend
   // snapshot's `recordedMs` — never computed locally — so it inherits the
@@ -122,9 +131,12 @@ function RecordPanel() {
         setError(null);
         break;
       case "stopped":
-        // Finalized without the user pressing Stop (backend-side teardown).
+        // Finalized without the user pressing Stop: a backend-side teardown, or
+        // the deck reaching the end of the tape (issue #36). An `endOfTape`
+        // reason switches the confirmation to "Tape ended — recording saved".
         setStatus("idle");
         setSavedPath(event.path);
+        setEndedAtTape(event.reason === "endOfTape");
         break;
       case "error":
         setStatus("idle");
@@ -148,6 +160,7 @@ function RecordPanel() {
       if (current()) handleStatus(event);
     };
     setSavedPath(null);
+    setEndedAtTape(false);
     // A new recording starts at zero, regardless of what the previous
     // session's counter last showed.
     setRecordedMs(0);
@@ -174,6 +187,8 @@ function RecordPanel() {
       const { path } = await invoke<{ path: string }>("stop_recording");
       setStatus("idle");
       setSavedPath(path);
+      // The user pressed Stop, so this is a manual save, never an end-of-tape one.
+      setEndedAtTape(false);
       setError(null);
     } catch (e) {
       // Stop can reject because the backend already finalized (teardown raced
@@ -369,7 +384,10 @@ function RecordPanel() {
           </div>
         )}
         {savedPath && status === "idle" && (
-          <p className="recording-saved">Saved as {savedPath}</p>
+          <p className="recording-saved">
+            {endedAtTape ? "Tape ended — recording saved: " : "Saved as "}
+            {savedPath}
+          </p>
         )}
         {error && <p className="recording-error">{error}</p>}
       </div>
