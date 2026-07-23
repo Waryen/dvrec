@@ -96,6 +96,10 @@ describe("Preview panel", () => {
     const img = await screen.findByRole("img", { name: /live preview/i });
     expect(img).toHaveAttribute("src", "blob:mock-frame");
     expect(screen.queryByText("NO SIGNAL")).toBeNull();
+    // The stream must render inside the aspect-ratio-constrained inner frame,
+    // not stretch to the (window-dependent) width of the dark surface itself
+    // — DV is 4:3 regardless of how wide the window is.
+    expect(img.parentElement).toHaveClass("preview-frame");
   });
 
   it("mirrors the deck's real transport state in the overlay status pill", async () => {

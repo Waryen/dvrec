@@ -228,27 +228,38 @@ function PreviewPanel({ onLevelsChange }: PreviewPanelProps) {
         <span className="preview-format">{formatLabel}</span>
       </header>
       <div className="preview-surface">
-        {frameUrl ? (
-          <>
-            <img className="preview-stream" src={frameUrl} alt="Live preview" />
-            <div className="preview-overlay-status">
-              <span className="preview-overlay-dot" aria-hidden="true" />
-              <span>
-                {transportState
-                  ? OVERLAY_STATUS_LABEL[transportState]
-                  : "Streaming"}
-              </span>
-            </div>
-            <div className="preview-overlay-timecode">--:--:--:--</div>
-            {recordedDatetime && (
-              <div className="preview-overlay-date">
-                {formatRecordedDatetime(recordedDatetime)}
+        {/* DV displays at 4:3 for both PAL (720 × 576) and NTSC (720 × 480):
+            storage pixels are non-square, so this inner frame fixes the
+            *display* aspect and is centered in the surface — the stream
+            must not stretch to fill the surface's own (window-dependent)
+            width. */}
+        <div className="preview-frame">
+          {frameUrl ? (
+            <>
+              <img
+                className="preview-stream"
+                src={frameUrl}
+                alt="Live preview"
+              />
+              <div className="preview-overlay-status">
+                <span className="preview-overlay-dot" aria-hidden="true" />
+                <span>
+                  {transportState
+                    ? OVERLAY_STATUS_LABEL[transportState]
+                    : "Streaming"}
+                </span>
               </div>
-            )}
-          </>
-        ) : (
-          <span className="preview-no-signal">NO SIGNAL</span>
-        )}
+              <div className="preview-overlay-timecode">--:--:--:--</div>
+              {recordedDatetime && (
+                <div className="preview-overlay-date">
+                  {formatRecordedDatetime(recordedDatetime)}
+                </div>
+              )}
+            </>
+          ) : (
+            <span className="preview-no-signal">NO SIGNAL</span>
+          )}
+        </div>
       </div>
       <div className="preview-controls">
         <button
