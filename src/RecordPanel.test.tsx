@@ -245,6 +245,22 @@ describe("Record panel", () => {
     ).toBeInTheDocument();
   });
 
+  it("shows a tape-ended confirmation when the deck stopped itself (end of tape)", async () => {
+    render(<RecordPanel />);
+    await screen.findByRole("button", { name: /start recording/i });
+    await startRecording();
+    pushStatus({ state: "recording", path: SAVED });
+
+    // The deck reached the end of the tape and stopped itself (issue #36).
+    pushStatus({ state: "stopped", path: SAVED, reason: "endOfTape" });
+
+    expect(screen.getByText("READY")).toBeInTheDocument();
+    const saved = screen.getByText(/tape ended/i);
+    expect(saved).toHaveTextContent(SAVED);
+    // It is a tape-ended message, not the plain manual "Saved as".
+    expect(screen.queryByText(/saved as/i)).not.toBeInTheDocument();
+  });
+
   it("syncs to the recording state from recording_state on mount", async () => {
     invokeMock.mockImplementation((command: unknown) =>
       command === "recording_state"

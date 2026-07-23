@@ -20,7 +20,7 @@ use super::metadata::{extract_recorded_datetime, RecordedDatetime};
 use super::pacing::FramePacer;
 use super::recording::{
     Recorder, RecordingLifecycle, RecordingOutcome, RecordingSink, RecordingSnapshot,
-    RecordingStatusEmit,
+    RecordingStatusEmit, StopReason,
 };
 use super::{DvDecoder, DvSignal, DvSource, TransportCommand, TransportError, TransportState, VideoStandard};
 
@@ -128,6 +128,15 @@ pub struct PreviewController {
     /// streamer that already decoded a frame from the old source stashes and
     /// releases before `set_source` clears, never after.
     recorded_datetime: Arc<Mutex<Option<RecordedDatetime>>>,
+    /// Whether the most recent transport command *we* issued through
+    /// [`PreviewController::transport`] was a Stop (issue #36). Every transport
+    /// command — user presses, and our own roll/freeze/stop couplings — flows
+    /// through that one method, so this latches "did we ask the deck to stop?".
+    /// The end-of-tape watcher reads it to label an observed `Stopped` as a
+    /// `manual` stop (we commanded it) versus an `end_of_tape` auto-stop (the
+    /// deck stopped itself). An atomic so the streaming loop can read it without
+    /// contending on either the pipeline or recording lock.
+    commanded_stop: Arc<AtomicBool>,
 }
 
 impl PreviewController {
@@ -149,6 +158,7 @@ impl PreviewController {
             })),
             recording: Arc::new(Mutex::new(None)),
             recorded_datetime: Arc::new(Mutex::new(None)),
+            commanded_stop: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -254,6 +264,13 @@ impl PreviewController {
         &self,
         command: TransportCommand,
     ) -> Option<Result<TransportState, TransportError>> {
+        // Latch whether *we* asked the deck to stop (issue #36), so a later
+        // observed `Stopped` can be told apart from the deck stopping itself at
+        // the end of the tape. Recorded on issue, not on success: a rejected
+        // Stop never actually halts the deck, so the watcher never sees the
+        // `Stopped` it would have to explain either way.
+        self.commanded_stop
+            .store(matches!(command, TransportCommand::Stop), Ordering::SeqCst);
         let mut pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
         let source = pipeline.source.as_mut()?;
         Some(source.transport(command).map(|()| source.transport_state()))
@@ -424,7 +441,9 @@ impl PreviewController {
         match recorder {
             Some(recorder) => {
                 let _ = self.transport(TransportCommand::Stop);
-                recorder.finish().map(|path| RecordingOutcome { path })
+                recorder
+                    .finish(StopReason::Manual)
+                    .map(|path| RecordingOutcome { path })
             }
             None => Err("no recording is in progress".into()),
         }
@@ -441,8 +460,50 @@ impl PreviewController {
             .expect("recording lock poisoned")
             .take();
         if let Some(recorder) = recorder {
-            let _ = recorder.finish();
+            let _ = recorder.finish(StopReason::Manual);
         }
+    }
+
+    /// The transport state of a source that is *actively recording* (recording
+    /// attached and not paused), or `None` when nothing is actively recording
+    /// (issue #36). The end-of-tape watcher polls this: `None` disarms it, a
+    /// non-`Stopped` state arms it, and a sustained `Stopped` fires the
+    /// auto-stop. Reads the recording flag and the transport state under their
+    /// own locks in turn — never both at once — preserving the invariant that
+    /// the pipeline and recording locks are never held together.
+    pub fn recording_transport_state(&self) -> Option<TransportState> {
+        let actively_recording = {
+            let recording = self.recording.lock().expect("recording lock poisoned");
+            matches!(recording.as_ref(), Some(recorder) if !recorder.is_paused())
+        };
+        if !actively_recording {
+            return None;
+        }
+        self.transport_state()
+    }
+
+    /// Finalizes an in-progress recording because the deck stopped under it
+    /// (issue #36), **without** issuing a transport Stop — the deck has already
+    /// stopped itself (end of tape) or been stopped by the user, so re-sending
+    /// Stop is at best redundant and at worst interferes with a deck that
+    /// auto-rewinds at tape end. The stop reason is `manual` when the halt
+    /// traces to a Stop we commanded, `end_of_tape` otherwise (the deck stopped
+    /// on its own). Returns the reason it finalized with, or `None` when nothing
+    /// was recording (a stop raced ahead of the watcher). The finalize runs
+    /// outside the recording lock, like every other terminal path.
+    pub fn auto_stop_recording(&self) -> Option<StopReason> {
+        let recorder = self
+            .recording
+            .lock()
+            .expect("recording lock poisoned")
+            .take()?;
+        let reason = if self.commanded_stop.load(Ordering::SeqCst) {
+            StopReason::Manual
+        } else {
+            StopReason::EndOfTape
+        };
+        let _ = recorder.finish(reason);
+        Some(reason)
     }
 
     /// Pauses the in-progress recording (issue #9): the tee keeps consuming
@@ -577,6 +638,92 @@ pub struct ChannelClosed;
 /// it exists only to test channel liveness across a sustained dropout.
 const NO_SIGNAL_LIVENESS_INTERVAL: Duration = Duration::from_millis(500);
 
+/// How often the streaming loop polls the deck's transport state while a
+/// recording is attached, watching for the deck stopping itself at the end of
+/// the tape (issue #36). ~1 s matches the cadence `TransportPanel` already
+/// polls at; the exact value is guidance, not spec — a second of latency is
+/// invisible because a stopped deck is feeding nothing to record anyway.
+const TRANSPORT_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Consecutive `Stopped` reads (at [`TRANSPORT_POLL_INTERVAL`]) before the
+/// end-of-tape auto-stop fires (issue #36). Debounces mode-transition flicker
+/// and the adapter mapping unknown transport modes to `Stopped`
+/// (`firewire.rs`): a real end of tape holds `Stopped`, a flicker does not.
+const AUTO_STOP_STOPPED_READS: u32 = 3;
+
+/// Watches an attached recording for the deck stopping itself at the end of the
+/// tape (issue #36), and finalizes the recording when it does. Polled once per
+/// [`TRANSPORT_POLL_INTERVAL`] from the preview streaming loop.
+///
+/// Detection is transport-based, never signal-based: real tapes hold blank
+/// stretches of minutes that the recording must ride through, so a `NoSignal`
+/// timeout would truncate them. Instead it fires only on a sustained
+/// `TransportState::Stopped` under an *actively recording* deck.
+///
+/// It arms only after seeing the deck in a non-`Stopped` state, so a source
+/// that reports `Stopped` by default (no controllable transport — the real
+/// Firewire adapter today, #32) never trips it: the feature is silently
+/// disabled for a deck whose state can't be read as running. Uncommanded
+/// `Rewinding`/`FastForwarding` keep it armed (a deck that auto-rewinds at tape
+/// end fires when the rewind lands on `Stopped`); only `Stopped` counts toward
+/// the debounce.
+struct EndOfTapeWatch {
+    last_poll: Instant,
+    /// Consecutive `Stopped` reads so far, toward [`AUTO_STOP_STOPPED_READS`].
+    stopped_reads: u32,
+    /// Whether the deck has been seen running (any non-`Stopped` state) since
+    /// the last reset — the guard that keeps a stuck-`Stopped` source from ever
+    /// firing.
+    armed: bool,
+}
+
+impl EndOfTapeWatch {
+    fn new(now: Instant) -> Self {
+        EndOfTapeWatch {
+            last_poll: now,
+            stopped_reads: 0,
+            armed: false,
+        }
+    }
+
+    /// Polls the deck's transport state at most once per interval and finalizes
+    /// the recording when a sustained `Stopped` is observed under an armed,
+    /// actively-recording deck. A no-op between poll ticks and whenever nothing
+    /// is actively recording.
+    fn poll(&mut self, controller: &PreviewController, now: Instant) {
+        if now.saturating_duration_since(self.last_poll) < TRANSPORT_POLL_INTERVAL {
+            return;
+        }
+        self.last_poll = now;
+        match controller.recording_transport_state() {
+            // Not actively recording (idle or paused): disarm so a pause that
+            // drops the deck to Stopped can't accumulate reads, and a fresh
+            // recording re-arms from scratch.
+            None => self.reset(),
+            Some(TransportState::Stopped) => {
+                if self.armed {
+                    self.stopped_reads += 1;
+                    if self.stopped_reads >= AUTO_STOP_STOPPED_READS {
+                        controller.auto_stop_recording();
+                        self.reset();
+                    }
+                }
+            }
+            // The deck is running (or shuttling): arm the watch and clear any
+            // partial streak — a stretch of Stopped must be *consecutive*.
+            Some(_) => {
+                self.armed = true;
+                self.stopped_reads = 0;
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.armed = false;
+        self.stopped_reads = 0;
+    }
+}
+
 /// The preview streaming loop: polls `controller` for events, emits frames
 /// and status *transitions* (not per-tick repeats), and paces on the frame
 /// standard's deadline grid. Injected `sleep`/`now` keep it testable against
@@ -593,6 +740,10 @@ pub fn run_preview_stream(
     let mut pacer = FramePacer::new(VideoStandard::Pal.frame_interval());
     let mut last_status: Option<PreviewStatus> = None;
     let mut last_emit = now();
+    // Watches an attached recording for the deck stopping itself at end of tape
+    // (issue #36) and auto-finalizes it. Polled every tick; it self-throttles to
+    // ~1 s and is inert whenever nothing is actively recording.
+    let mut end_of_tape = EndOfTapeWatch::new(now());
     // One exit shape for every teardown path, so a future path can't forget to
     // close out the recording. `finalize_recording` is generation-scoped, so a
     // stale loop's exit never finalizes its successor's recording; `release`
@@ -604,6 +755,12 @@ pub fn run_preview_stream(
         }
     };
     loop {
+        // Watch for the deck stopping under an active recording (issue #36),
+        // before handling this tick's frame. Self-throttled to the poll
+        // interval; a fired auto-stop finalizes on the recording's own status
+        // channel and leaves the preview loop running (a stopped deck simply
+        // yields NoSignal from here on).
+        end_of_tape.poll(controller, now());
         let event = controller.next_event(ticket);
         let status = match &event {
             PreviewEvent::Stopped => PreviewStatus::Stopped,
@@ -869,7 +1026,12 @@ mod tests {
 
     #[test]
     fn stops_cleanly_and_can_be_restarted() {
-        let controller = controller();
+        // A looping source, so the restarted preview has footage to stream again
+        // after the first session consumed the single frame (a default source
+        // would stop at end of tape — issue #36).
+        let controller = controller_with(Box::new(MockDvSource::looping(
+            synth::encode_frame(VideoStandard::Pal, [1, 2, 3]).as_bytes().to_vec(),
+        )));
         let ticket = controller.begin().expect("preview begins");
         match controller.next_event(&ticket) {
             PreviewEvent::Frame { jpeg, .. } => {
@@ -1001,7 +1163,10 @@ mod tests {
         let clip = synth::encode_frame_with_audio(VideoStandard::Pal, [10, 20, 30], tone)
             .as_bytes()
             .to_vec();
-        let controller = controller_with(Box::new(MockDvSource::from_bytes(clip)));
+        // Looping: the loop is driven for more frames than the one-frame clip
+        // holds, so the source must feed an endless stream rather than stopping
+        // at end of tape (issue #36).
+        let controller = controller_with(Box::new(MockDvSource::looping(clip)));
         let ticket = controller.begin().expect("preview begins");
 
         let messages = run_with_fake_clock(&controller, &ticket, 2);
@@ -1110,7 +1275,9 @@ mod tests {
     #[test]
     fn streams_every_frame_on_the_full_rate_grid_without_drift() {
         let clip = synth::clip(VideoStandard::Pal, &[[200, 40, 40], [40, 200, 40]]);
-        let controller = controller_with(Box::new(MockDvSource::from_bytes(clip)));
+        // Looping: 50 frames are paced from a two-frame clip, so the source must
+        // supply a continuous stream (issue #36).
+        let controller = controller_with(Box::new(MockDvSource::looping(clip)));
         let ticket = controller.begin().expect("preview begins");
 
         let messages = run_with_fake_clock(&controller, &ticket, 50);
@@ -1138,7 +1305,8 @@ mod tests {
     #[test]
     fn paces_ntsc_frames_at_the_ntsc_rate() {
         let clip = synth::clip(VideoStandard::Ntsc, &[[200, 40, 40], [40, 200, 40]]);
-        let controller = controller_with(Box::new(MockDvSource::from_bytes(clip)));
+        // Looping: 30 frames from a two-frame clip (issue #36).
+        let controller = controller_with(Box::new(MockDvSource::looping(clip)));
         let ticket = controller.begin().expect("preview begins");
 
         let messages = run_with_fake_clock(&controller, &ticket, 30);
@@ -1255,7 +1423,10 @@ mod tests {
 
     #[test]
     fn recorded_datetime_resets_when_a_new_preview_session_starts() {
-        let controller = controller_with(Box::new(MockDvSource::from_bytes(datetime_clip())));
+        // Looping, so the restarted session re-decodes the datetime-carrying
+        // frame (a default source would stop at end of tape after the first
+        // session consumed it — issue #36).
+        let controller = controller_with(Box::new(MockDvSource::looping(datetime_clip())));
         let ticket = controller.begin().expect("preview begins");
         controller.next_event(&ticket);
         assert_eq!(controller.recorded_datetime(), Some(sample_datetime()));

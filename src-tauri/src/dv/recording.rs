@@ -107,11 +107,26 @@ impl RecordingSinkFactory for ProductionSinkFactory {
     }
 }
 
+/// Why a recording finalized cleanly (issue #36): the user (or a deterministic
+/// teardown) stopped it, or the deck stopped itself at the end of the tape.
+/// Serializes as `"manual"` / `"endOfTape"`, so the UI can distinguish an
+/// auto-stop ("Tape ended — recording saved") from a stop the user asked for.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum StopReason {
+    /// The user pressed Stop, or a deterministic teardown (preview stop, source
+    /// change/loss) closed the recording out.
+    Manual,
+    /// The deck stopped on its own with the recording still running — the tape
+    /// reached its end (issue #36).
+    EndOfTape,
+}
+
 /// A UI-facing recording transition, pushed over the status channel. Serializes
 /// as `{"state":"recording","path":…}` / `{"state":"paused","path":…}` /
-/// `{"state":"stopped","path":…}` / `{"state":"error","message":…}`. Resuming
-/// from a pause re-emits `Recording`, not a distinct "resumed" event — from the
-/// UI's perspective a resumed recording is simply recording again.
+/// `{"state":"stopped","path":…,"reason":…}` / `{"state":"error","message":…}`.
+/// Resuming from a pause re-emits `Recording`, not a distinct "resumed" event —
+/// from the UI's perspective a resumed recording is simply recording again.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum RecordingStatusEvent {
@@ -120,8 +135,9 @@ pub enum RecordingStatusEvent {
     /// Recording is paused: frames arriving on the tee are being skipped, not
     /// written to `path`.
     Paused { path: String },
-    /// Recording finalized cleanly (explicit stop, or stream teardown).
-    Stopped { path: String },
+    /// Recording finalized cleanly (explicit stop, stream teardown, or the deck
+    /// reaching the end of the tape — see [`StopReason`]).
+    Stopped { path: String, reason: StopReason },
     /// Recording failed and was abandoned mid-stream.
     Error { message: String },
 }
@@ -382,13 +398,14 @@ impl Recorder {
     }
 
     /// Finalizes the recording on an explicit stop or a clean teardown, emitting
-    /// the terminal status. A clean finish reports `stopped` and returns the
-    /// path. If *no* frame was ever captured (the sink never opened), the file
-    /// is only the claimed placeholder — remove it and report `error`, not a
-    /// phantom `Saved as` for a file that has no recording in it. A failed
-    /// finalize reports `error` and returns it, so `stop_recording` surfaces the
-    /// failure to its caller.
-    pub(crate) fn finish(mut self) -> Result<String, String> {
+    /// the terminal status. A clean finish reports `stopped` (carrying `reason`,
+    /// so the UI can tell a user Stop from an end-of-tape auto-stop — issue #36)
+    /// and returns the path. If *no* frame was ever captured (the sink never
+    /// opened), the file is only the claimed placeholder — remove it and report
+    /// `error`, not a phantom `Saved as` for a file that has no recording in it.
+    /// A failed finalize reports `error` and returns it, so `stop_recording`
+    /// surfaces the failure to its caller.
+    pub(crate) fn finish(mut self, reason: StopReason) -> Result<String, String> {
         let display_path = self.path.display().to_string();
         if self.pinned.is_none() {
             let _ = self.sink.finish();
@@ -415,6 +432,7 @@ impl Recorder {
                 mp4_meta::patch_recorded_datetime(&self.path, self.recorded_datetime);
                 (self.emit)(RecordingStatusEvent::Stopped {
                     path: display_path.clone(),
+                    reason,
                 });
                 Ok(display_path)
             }
@@ -671,7 +689,21 @@ mod tests {
         }
     }
 
+    /// A controller over a *looping* mock source, so a test can pace or record
+    /// more frames than a short clip holds — the recording tests care about a
+    /// continuous stream, not about the deck reaching the end of the tape (that
+    /// is [`controller_over_stopping`]'s and the end-of-tape tests' concern).
     fn controller_over(clip: Vec<u8>) -> PreviewController {
+        let controller =
+            PreviewController::new(Box::new(MinimalDvDecoder), Box::new(MinimalDvAudioDecoder));
+        controller.set_source(Box::new(MockDvSource::looping(clip)));
+        controller
+    }
+
+    /// A controller over a default (stop-at-end) mock source, for the
+    /// end-of-tape tests (issue #36) where the deck must run off the end of the
+    /// tape and stop itself.
+    fn controller_over_stopping(clip: Vec<u8>) -> PreviewController {
         let controller =
             PreviewController::new(Box::new(MinimalDvDecoder), Box::new(MinimalDvAudioDecoder));
         controller.set_source(Box::new(MockDvSource::from_bytes(clip)));
@@ -740,7 +772,8 @@ mod tests {
                     path: path.display().to_string()
                 },
                 RecordingStatusEvent::Stopped {
-                    path: path.display().to_string()
+                    path: path.display().to_string(),
+                    reason: StopReason::Manual,
                 },
             ],
         );
@@ -812,7 +845,7 @@ mod tests {
 
         assert!(recorder.write(&image, &audio, VideoStandard::Pal, Some(first)).is_continue());
         assert!(recorder.write(&image, &audio, VideoStandard::Pal, Some(later)).is_continue());
-        recorder.finish().expect("finalizes");
+        recorder.finish(StopReason::Manual).expect("finalizes");
 
         let bytes = std::fs::read(&path).expect("finished file exists");
         assert_eq!(
@@ -847,7 +880,7 @@ mod tests {
         assert!(recorder.write(&image, &audio, VideoStandard::Pal, Some(paused_only)).is_continue());
         recorder.set_paused(false);
         assert!(recorder.write(&image, &audio, VideoStandard::Pal, None).is_continue());
-        recorder.finish().expect("finalizes");
+        recorder.finish(StopReason::Manual).expect("finalizes");
 
         let bytes = std::fs::read(&path).expect("finished file exists");
         assert_eq!(
@@ -880,7 +913,7 @@ mod tests {
 
         assert!(recorder.write(&image, &audio, VideoStandard::Pal, None).is_continue());
         assert!(recorder.write(&image, &audio, VideoStandard::Pal, Some(detected)).is_continue());
-        recorder.finish().expect("finalizes");
+        recorder.finish(StopReason::Manual).expect("finalizes");
 
         let bytes = std::fs::read(&path).expect("finished file exists");
         assert_eq!(read_mvhd_creation_time(&bytes), SAMPLE_MP4_EPOCH_SECONDS as u32);
@@ -1128,7 +1161,8 @@ mod tests {
                     path: path.display().to_string()
                 },
                 RecordingStatusEvent::Stopped {
-                    path: path.display().to_string()
+                    path: path.display().to_string(),
+                    reason: StopReason::Manual,
                 },
             ],
             "paused emits once, resume re-emits recording (no distinct 'resumed' event)",
@@ -1902,6 +1936,361 @@ mod tests {
             log.lock().unwrap().finishes,
             0,
             "a stale loop must not finalize the new generation's recording",
+        );
+    }
+
+    // --- End-of-tape auto-stop (issue #36) -------------------------------
+
+    /// A PAL clip of `frames` distinct-ish frames, long enough that playback
+    /// lasts well over the transport poll interval so the end-of-tape watcher
+    /// observes the deck *running* (and arms) before the tape ends.
+    fn long_pal_clip(frames: usize) -> Vec<u8> {
+        let colors: Vec<[u8; 3]> = (0..frames)
+            .map(|n| {
+                let v = (10 + (n % 200)) as u8;
+                [v, v, v]
+            })
+            .collect();
+        synth::clip(VideoStandard::Pal, &colors)
+    }
+
+    /// Drives the paced stream loop against a fake clock until the recording
+    /// produces a terminal event (`stopped`/`error`) or `max_sim` of simulated
+    /// time elapses — then stops the preview. Unlike [`run_frames`] it does not
+    /// cut off after N frames: the point is to let the end-of-tape transport
+    /// watcher (issue #36) run across simulated seconds. `on_frame(n, ctrl)` is
+    /// invoked as each frame is emitted, so a test can inject a transport
+    /// command mid-stream (a user Stop, a fast-forward, a pause).
+    fn run_until_recording_ends(
+        controller: &PreviewController,
+        ticket: &PreviewTicket,
+        events: &Arc<Mutex<Vec<RecordingStatusEvent>>>,
+        max_sim: Duration,
+        on_frame: impl Fn(usize, &PreviewController),
+    ) {
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let frames = Cell::new(0usize);
+        run_preview_stream(
+            controller,
+            ticket,
+            |message| {
+                if matches!(message, StreamMessage::Frame(_)) {
+                    frames.set(frames.get() + 1);
+                    on_frame(frames.get(), controller);
+                }
+                let ended = events.lock().unwrap().iter().any(|event| {
+                    matches!(
+                        event,
+                        RecordingStatusEvent::Stopped { .. } | RecordingStatusEvent::Error { .. }
+                    )
+                });
+                if ended || clock.get().duration_since(start) >= max_sim {
+                    controller.stop();
+                }
+                Ok(())
+            },
+            |delay| clock.set(clock.get() + delay),
+            || clock.get(),
+        );
+    }
+
+    /// The last `stopped` reason an event log recorded, if any.
+    fn last_stop_reason(events: &Arc<Mutex<Vec<RecordingStatusEvent>>>) -> Option<StopReason> {
+        events.lock().unwrap().iter().rev().find_map(|event| match event {
+            RecordingStatusEvent::Stopped { reason, .. } => Some(*reason),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn the_deck_stopping_itself_at_end_of_tape_auto_finalizes_the_recording() {
+        // Headline (issue #36): the mock deck reaches the end of the tape and
+        // stops itself; the running recording auto-finalizes within the debounce
+        // window, the file is saved, and the stop reason is `end_of_tape`.
+        use crate::dv::TransportState;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller = controller_over_stopping(long_pal_clip(50));
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path.clone(), emit)
+            .expect("recording attaches");
+
+        run_until_recording_ends(&controller, &ticket, &events, Duration::from_secs(30), |_, _| {});
+
+        assert_eq!(
+            last_stop_reason(&events),
+            Some(StopReason::EndOfTape),
+            "the deck stopping itself finalizes with the end_of_tape reason",
+        );
+        assert_eq!(log.lock().unwrap().finishes, 1, "the file is finalized once");
+        assert!(path.exists(), "the recording is saved");
+        assert_eq!(
+            controller.recording_snapshot().state,
+            RecordingLifecycle::Idle,
+            "the recording is detached after the auto-stop",
+        );
+        assert_ne!(
+            controller.transport_state(),
+            Some(TransportState::Playing),
+            "the deck stopped itself — the auto-stop must not have rolled it again",
+        );
+    }
+
+    #[test]
+    fn the_auto_stop_does_not_issue_a_transport_stop() {
+        // The auto-stop finalizes *without* commanding the deck (it already
+        // stopped itself), so a deck that would auto-rewind at tape end is not
+        // interfered with. `auto_stop_recording` on a still-Playing deck must
+        // leave the transport untouched — it does not re-send Stop.
+        use crate::dv::TransportState;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller = controller_over(synth::clip(VideoStandard::Pal, &[[1, 2, 3]]));
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path, emit)
+            .expect("recording attaches");
+        controller.next_event(&ticket); // one real frame, so the sink opens
+
+        let reason = controller.auto_stop_recording();
+
+        assert_eq!(reason, Some(StopReason::EndOfTape));
+        assert_eq!(
+            controller.transport_state(),
+            Some(TransportState::Playing),
+            "auto-stop must not send a transport Stop of its own",
+        );
+        assert_eq!(last_stop_reason(&events), Some(StopReason::EndOfTape));
+    }
+
+    #[test]
+    fn a_user_commanded_stop_during_recording_finalizes_with_reason_manual() {
+        // Scope extension (issue #36): a user Stop through the transport (not the
+        // record panel's own Stop) also finalizes the recording, distinguished
+        // from an end-of-tape auto-stop by the `manual` reason.
+        use crate::dv::TransportCommand;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller = controller_over_stopping(long_pal_clip(50));
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path, emit)
+            .expect("recording attaches");
+
+        // After playback has run long enough for the watcher to arm, the user
+        // stops the deck through the transport controls.
+        run_until_recording_ends(&controller, &ticket, &events, Duration::from_secs(30), |n, ctrl| {
+            if n == 30 {
+                ctrl.transport(TransportCommand::Stop);
+            }
+        });
+
+        assert_eq!(
+            last_stop_reason(&events),
+            Some(StopReason::Manual),
+            "a user-commanded Stop finalizes with the manual reason, not end_of_tape",
+        );
+        assert_eq!(log.lock().unwrap().finishes, 1, "the file is finalized");
+    }
+
+    #[test]
+    fn a_blank_mid_tape_stretch_does_not_stop_the_recording() {
+        // Real tapes hold blank stretches of minutes; the recording must ride
+        // through them. Sustained NoSignal while the deck stays Playing must
+        // never trip the (transport-based, not signal-based) auto-stop.
+        struct BlankAfterFirst {
+            emitted: bool,
+        }
+        impl crate::dv::DvSource for BlankAfterFirst {
+            fn next_signal(&mut self) -> crate::dv::DvSignal {
+                if self.emitted {
+                    crate::dv::DvSignal::NoSignal
+                } else {
+                    self.emitted = true;
+                    crate::dv::DvSignal::Frame(synth::encode_frame(VideoStandard::Pal, [1, 2, 3]))
+                }
+            }
+            fn transport(&mut self, _c: crate::dv::TransportCommand) -> Result<(), crate::dv::TransportError> {
+                Ok(())
+            }
+            fn transport_state(&self) -> crate::dv::TransportState {
+                // The deck keeps rolling through the blank — a real tape gap.
+                crate::dv::TransportState::Playing
+            }
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller =
+            PreviewController::new(Box::new(MinimalDvDecoder), Box::new(MinimalDvAudioDecoder));
+        controller.set_source(Box::new(BlankAfterFirst { emitted: false }));
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path, emit)
+            .expect("recording attaches");
+
+        // Ride two minutes of blank tape; the watcher must not fire.
+        run_until_recording_ends(&controller, &ticket, &events, Duration::from_secs(120), |_, _| {});
+
+        assert_eq!(
+            last_stop_reason(&events),
+            Some(StopReason::Manual),
+            "a long blank stretch must not auto-stop: the only stop is the forced teardown",
+        );
+        assert!(
+            log.lock().unwrap().video_writes >= 1,
+            "the frame before the blank was recorded",
+        );
+    }
+
+    #[test]
+    fn a_paused_recording_is_never_auto_stopped_by_a_stopped_reading() {
+        // A paused recording must not be auto-stopped, even if the deck reads
+        // Stopped (pause protection on some decks drops Freeze to Stop).
+        use crate::dv::TransportCommand;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller = controller_over_stopping(long_pal_clip(50));
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path, emit)
+            .expect("recording attaches");
+
+        run_until_recording_ends(&controller, &ticket, &events, Duration::from_secs(8), |n, ctrl| {
+            if n == 30 {
+                ctrl.pause_recording().expect("pauses");
+                // Force the deck to Stopped under the paused recording.
+                ctrl.transport(TransportCommand::Stop);
+            }
+        });
+
+        assert_eq!(
+            last_stop_reason(&events),
+            Some(StopReason::Manual),
+            "a paused recording is not auto-stopped; only the forced teardown finalizes it",
+        );
+    }
+
+    #[test]
+    fn uncommanded_shuttling_does_not_stop_the_recording() {
+        // Uncommanded Rewinding/FastForwarding are tolerated: only a Stopped
+        // reading counts toward the auto-stop. A deck shuttling under a running
+        // recording keeps recording.
+        use crate::dv::TransportCommand;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller = controller_over_stopping(long_pal_clip(50));
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path, emit)
+            .expect("recording attaches");
+
+        run_until_recording_ends(&controller, &ticket, &events, Duration::from_secs(8), |n, ctrl| {
+            if n == 30 {
+                ctrl.transport(TransportCommand::FastForward);
+            }
+        });
+
+        assert_eq!(
+            last_stop_reason(&events),
+            Some(StopReason::Manual),
+            "a fast-forwarding deck must not auto-stop the recording",
+        );
+    }
+
+    #[test]
+    fn a_source_whose_transport_reads_stopped_never_auto_stops() {
+        // A source with no controllable transport reports Stopped by default
+        // (the real Firewire adapter today, #32). The watcher never sees it
+        // running, so it never arms and never fires: the feature is silently
+        // disabled and recording behaves exactly as before.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller =
+            PreviewController::new(Box::new(MinimalDvDecoder), Box::new(MinimalDvAudioDecoder));
+        controller.set_source(Box::new(DeafTransportSource(MockDvSource::from_bytes(
+            long_pal_clip(50),
+        ))));
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path, emit)
+            .expect("recording attaches");
+
+        run_until_recording_ends(&controller, &ticket, &events, Duration::from_secs(15), |_, _| {});
+
+        assert_eq!(
+            last_stop_reason(&events),
+            Some(StopReason::Manual),
+            "a Stopped-by-default source is never auto-stopped; only the teardown finalizes it",
+        );
+        assert!(log.lock().unwrap().video_writes >= 1, "it still records normally");
+    }
+
+    #[test]
+    fn recording_transport_state_is_none_when_idle_or_paused() {
+        use crate::dv::TransportState;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller = controller_over(synth::clip(VideoStandard::Pal, &[[1, 2, 3]]));
+        let _ticket = controller.begin().expect("preview begins");
+
+        assert_eq!(
+            controller.recording_transport_state(),
+            None,
+            "nothing is recording, so there is no deck to watch",
+        );
+
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (_events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path, emit)
+            .expect("recording attaches");
+        assert_eq!(
+            controller.recording_transport_state(),
+            Some(TransportState::Playing),
+            "an active recording exposes its deck's transport state to the watcher",
+        );
+
+        controller.pause_recording().expect("pauses");
+        assert_eq!(
+            controller.recording_transport_state(),
+            None,
+            "a paused recording is not watched for end of tape",
+        );
+    }
+
+    #[test]
+    fn stopped_event_serializes_its_reason() {
+        assert_eq!(
+            serde_json::to_value(RecordingStatusEvent::Stopped {
+                path: "out.mp4".into(),
+                reason: StopReason::EndOfTape,
+            })
+            .expect("serializable"),
+            serde_json::json!({"state": "stopped", "path": "out.mp4", "reason": "endOfTape"}),
+        );
+        assert_eq!(
+            serde_json::to_value(RecordingStatusEvent::Stopped {
+                path: "out.mp4".into(),
+                reason: StopReason::Manual,
+            })
+            .expect("serializable"),
+            serde_json::json!({"state": "stopped", "path": "out.mp4", "reason": "manual"}),
         );
     }
 }
