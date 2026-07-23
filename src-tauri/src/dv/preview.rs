@@ -264,16 +264,21 @@ impl PreviewController {
         &self,
         command: TransportCommand,
     ) -> Option<Result<TransportState, TransportError>> {
-        // Latch whether *we* asked the deck to stop (issue #36), so a later
-        // observed `Stopped` can be told apart from the deck stopping itself at
-        // the end of the tape. Recorded on issue, not on success: a rejected
-        // Stop never actually halts the deck, so the watcher never sees the
-        // `Stopped` it would have to explain either way.
-        self.commanded_stop
-            .store(matches!(command, TransportCommand::Stop), Ordering::SeqCst);
         let mut pipeline = self.pipeline.lock().expect("preview pipeline poisoned");
         let source = pipeline.source.as_mut()?;
-        Some(source.transport(command).map(|()| source.transport_state()))
+        let result = source.transport(command);
+        // Latch whether *we* asked the deck to stop (issue #36), so a later
+        // observed `Stopped` can be told apart from the deck stopping itself at
+        // the end of the tape. Only a command the deck *accepted* updates the
+        // latch: a rejected Stop never halts the deck, so it must not make a
+        // genuine later end-of-tape `Stopped` look manual; and any accepted
+        // non-Stop command (Play / Pause / shuttle) clears it — the deck is no
+        // longer stopped at our request.
+        if result.is_ok() {
+            self.commanded_stop
+                .store(matches!(command, TransportCommand::Stop), Ordering::SeqCst);
+        }
+        Some(result.map(|()| source.transport_state()))
     }
 
     /// The active source's current transport state, or `None` when no source
@@ -407,6 +412,10 @@ impl PreviewController {
             recorder.announce();
             *recording = Some(recorder);
         }
+        // A newly attached recording has not been commanded to stop (issue
+        // #36): reset the latch so its end-of-tape watch starts from a clean
+        // slate even if the roll below is rejected by a deaf transport (#32).
+        self.commanded_stop.store(false, Ordering::SeqCst);
         // Roll the tape (issue #33). Issued with the recording lock released —
         // `transport` takes the pipeline lock, and the two are never held at
         // once (same discipline as `pause_recording`/`resume_recording`).

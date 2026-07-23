@@ -2102,6 +2102,66 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_stop_does_not_mislabel_a_later_end_of_tape_as_manual() {
+        // Regression (issue #36 review): a deck that *rejects* a Stop keeps
+        // rolling, so a genuine end-of-tape `Stopped` that follows must still be
+        // reported as end_of_tape — the rejected Stop was never actually
+        // commanded through to the deck, so only an *accepted* Stop makes a stop
+        // "manual". A stale "manual" latch here would mislabel the auto-stop.
+        use crate::dv::{DvSignal, DvSource, TransportCommand, TransportError, TransportState};
+
+        // Forwards everything to a real stop-at-end mock, but rejects Stop (as a
+        // busy deck / driver can — #32) so the tape plays on to its end.
+        struct RejectsStopSource(MockDvSource);
+        impl DvSource for RejectsStopSource {
+            fn next_signal(&mut self) -> DvSignal {
+                self.0.next_signal()
+            }
+            fn transport(&mut self, command: TransportCommand) -> Result<(), TransportError> {
+                if matches!(command, TransportCommand::Stop) {
+                    return Err(TransportError::Rejected("deck busy".into()));
+                }
+                self.0.transport(command)
+            }
+            fn transport_state(&self) -> TransportState {
+                self.0.transport_state()
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = resolve_output_path(dir.path().to_str().unwrap(), "clip").expect("valid path");
+        let controller =
+            PreviewController::new(Box::new(MinimalDvDecoder), Box::new(MinimalDvAudioDecoder));
+        controller.set_source(Box::new(RejectsStopSource(MockDvSource::from_bytes(long_pal_clip(
+            50,
+        )))));
+        let ticket = controller.begin().expect("preview begins");
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let (events, emit) = collector();
+        controller
+            .attach_recording(FakeSink::new(&log), path, emit)
+            .expect("recording attaches");
+
+        // Part-way through, the user commands Stop but the deck rejects it and
+        // keeps rolling; the tape then runs to its end and the deck stops itself.
+        run_until_recording_ends(&controller, &ticket, &events, Duration::from_secs(30), |n, ctrl| {
+            if n == 30 {
+                assert_eq!(
+                    ctrl.transport(TransportCommand::Stop),
+                    Some(Err(TransportError::Rejected("deck busy".into()))),
+                    "precondition: the deck rejects the Stop and keeps playing",
+                );
+            }
+        });
+
+        assert_eq!(
+            last_stop_reason(&events),
+            Some(StopReason::EndOfTape),
+            "a rejected Stop must not make the genuine end-of-tape stop look manual",
+        );
+    }
+
+    #[test]
     fn a_blank_mid_tape_stretch_does_not_stop_the_recording() {
         // Real tapes hold blank stretches of minutes; the recording must ride
         // through them. Sustained NoSignal while the deck stays Playing must
