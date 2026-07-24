@@ -277,42 +277,44 @@ function RecordPanel() {
             </button>
           </div>
         </label>
-        <label className="output-field">
-          <span className="output-label">File name</span>
-          <div className="output-filename">
-            <input
-              className="output-filename-input"
-              type="text"
-              value={fileName}
-              onChange={(e) => setFileName(e.target.value)}
-              placeholder="recording"
+        <div className="output-fields-row">
+          <label className="output-field output-field-filename">
+            <span className="output-label">File name</span>
+            <div className="output-filename">
+              <input
+                className="output-filename-input"
+                type="text"
+                value={fileName}
+                onChange={(e) => setFileName(e.target.value)}
+                placeholder="recording"
+                disabled={isActive}
+                aria-label="File name"
+              />
+              <span className="output-suffix">.mp4</span>
+            </div>
+          </label>
+          <label className="output-field output-field-format">
+            <span className="output-label">Format</span>
+            <select
+              className="output-format"
+              value={format}
+              onChange={(e) => setFormat(e.target.value)}
               disabled={isActive}
-              aria-label="File name"
-            />
-            <span className="output-suffix">.mp4</span>
-          </div>
-        </label>
-        <label className="output-field">
-          <span className="output-label">Format</span>
-          <select
-            className="output-format"
-            value={format}
-            onChange={(e) => setFormat(e.target.value)}
-            disabled={isActive}
-            aria-label="Format"
-          >
-            <option value="mp4">MP4 · H.264</option>
-            <option value="avi" disabled>
-              AVI — soon
-            </option>
-            <option value="mov" disabled>
-              MOV — soon
-            </option>
-            <option value="mkv" disabled>
-              MKV — soon
-            </option>
-          </select>
-        </label>
+              aria-label="Format"
+            >
+              <option value="mp4">MP4 · H.264</option>
+              <option value="avi" disabled>
+                AVI — soon
+              </option>
+              <option value="mov" disabled>
+                MOV — soon
+              </option>
+              <option value="mkv" disabled>
+                MKV — soon
+              </option>
+            </select>
+          </label>
+        </div>
       </div>
       <div className="recording-pane">
         <header className="recording-header">
@@ -331,12 +333,10 @@ function RecordPanel() {
           {status === "idle" && (
             <span className="recording-pill">READY</span>
           )}
-          {(status === "recording" || status === "paused") && (
-            <span className="recording-duration" aria-label="Recording duration">
-              {formatDuration(recordedMs)}
-            </span>
-          )}
         </header>
+        <span className="recording-duration" aria-label="Recording duration">
+          {formatDuration(recordedMs)}
+        </span>
         {status === "idle" && (
           <button
             type="button"
@@ -372,7 +372,7 @@ function RecordPanel() {
               className="recording-action recording-resume"
               onClick={resumeRecording}
             >
-              Resume
+              ● Resume
             </button>
             <button
               type="button"
@@ -390,6 +390,11 @@ function RecordPanel() {
           </p>
         )}
         {error && <p className="recording-error">{error}</p>}
+        {status === "idle" && !savedPath && !error && (
+          <p className="recording-hint">
+            Saved to your folder as MP4 with the recorded date embedded.
+          </p>
+        )}
       </div>
     </section>
   );

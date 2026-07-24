@@ -48,6 +48,15 @@ describe("formatRecordedDatetime", () => {
   });
 });
 
+// The Recorded row is the only one backed by live poll data — Standard, Mode,
+// and Tape length also render "Unavailable" (no backend source exists for
+// them yet), so tests that care specifically about the Recorded value look up
+// its row by the adjacent "Recorded" label rather than matching the text
+// "Unavailable" directly, which would now be ambiguous.
+function recordedValue() {
+  return screen.getByText("Recorded").nextElementSibling;
+}
+
 describe("Cassette panel", () => {
   beforeEach(() => {
     invokeMock.mockReset();
@@ -59,7 +68,8 @@ describe("Cassette panel", () => {
     render(<CassettePanel />);
 
     expect(invokeMock).toHaveBeenCalledWith("cassette_metadata");
-    expect(await screen.findByText("Unavailable")).toBeInTheDocument();
+    await screen.findByText("Recorded");
+    expect(recordedValue()).toHaveTextContent("Unavailable");
   });
 
   it("shows the formatted recorded date/time once known", async () => {
@@ -75,6 +85,22 @@ describe("Cassette panel", () => {
     render(<CassettePanel />);
 
     expect(await screen.findByText("14 JUL 2003 · 21:30")).toBeInTheDocument();
+  });
+
+  it("shows Standard, Mode, and Tape length as unavailable (no backend source yet)", async () => {
+    invokeMock.mockResolvedValue(null);
+
+    render(<CassettePanel />);
+
+    expect(screen.getByText("Standard").nextElementSibling).toHaveTextContent(
+      "Unavailable",
+    );
+    expect(screen.getByText("Mode").nextElementSibling).toHaveTextContent(
+      "Unavailable",
+    );
+    expect(
+      screen.getByText("Tape length").nextElementSibling,
+    ).toHaveTextContent("Unavailable");
   });
 
   it("includes the design's explanatory note", async () => {
@@ -97,7 +123,7 @@ describe("Cassette panel", () => {
 
       render(<CassettePanel />);
       await act(async () => {}); // flush the mount read
-      expect(screen.getByText("Unavailable")).toBeInTheDocument();
+      expect(recordedValue()).toHaveTextContent("Unavailable");
 
       value = {
         year: 2003,
@@ -139,7 +165,7 @@ describe("Cassette panel", () => {
         await vi.advanceTimersByTimeAsync(1000);
       });
 
-      expect(screen.getByText("Unavailable")).toBeInTheDocument();
+      expect(recordedValue()).toHaveTextContent("Unavailable");
     } finally {
       vi.useRealTimers();
     }
@@ -169,7 +195,8 @@ describe("Cassette panel", () => {
 
     render(<CassettePanel />);
 
-    expect(await screen.findByText("Unavailable")).toBeInTheDocument();
+    await screen.findByText("Recorded");
+    expect(recordedValue()).toHaveTextContent("Unavailable");
   });
 
   it("ignores a stale slow response that resolves after a newer poll", async () => {
