@@ -5,7 +5,8 @@
   "type": "module",
   "description": "WebDriver smoke test: launches the built Tauri app and asserts the window renders backend app info over IPC.",
   "scripts": {
-    "test": "mocha --timeout 120000 test/smoke.test.js"
+    "test": "mocha --timeout 120000 test/smoke.test.js",
+    "test:unit": "mocha test/edge-driver.test.js"
   },
   "devDependencies": {
     "chai": "^5.2.1",
