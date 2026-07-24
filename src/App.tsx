@@ -36,7 +36,7 @@ function App() {
           <span className="app-logo-glyph" />
         </div>
         <div className="app-heading">
-          <span className="app-name">dvrec</span>
+          <h1 className="app-name">dvrec</h1>
           <span className="app-subtitle">Mini DV Digitizer</span>
         </div>
         <div className="top-bar-spacer" />

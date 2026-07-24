@@ -46,6 +46,12 @@ describe("App shell", () => {
     expect(screen.getByText("RECORDING")).toBeInTheDocument();
   });
 
+  it("renders an <h1>dvrec</h1> heading (webdriver/test/smoke.test.js finds it by By.css('h1'))", async () => {
+    render(<App />);
+    const heading = await screen.findByRole("heading", { level: 1 });
+    expect(heading).toHaveTextContent("dvrec");
+  });
+
   it("renders the app name and version returned from the backend", async () => {
     render(<App />);
     expect(await screen.findByText("dvrec v0.1.0")).toBeInTheDocument();
