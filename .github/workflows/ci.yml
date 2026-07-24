@@ -62,6 +62,17 @@ jobs:
       - name: Install smoke-test dependencies
         run: npm ci --prefix webdriver
 
+      - name: Smoke-test helper unit tests
+        run: npm run test:unit --prefix webdriver
+
+      # The runner's pre-baked EDGEWEBDRIVER can drift from the WebView2
+      # Runtime it actually launches (issue #42: msedgedriver then fails
+      # session creation with "DevToolsActivePort file doesn't exist"
+      # instead of a version-mismatch error). Download the driver build that
+      # matches the installed runtime and point EDGEWEBDRIVER at it instead.
+      - name: Resolve msedgedriver matching the installed WebView2 Runtime
+        run: node webdriver/scripts/install-matching-edgedriver.mjs
+
       - name: Windows smoke test (launch + IPC)
         run: npm test --prefix webdriver
         env:
