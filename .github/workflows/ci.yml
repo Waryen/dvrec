@@ -77,3 +77,10 @@ jobs:
         run: npm test --prefix webdriver
         env:
           TAURI_APP_BINARY: ${{ github.workspace }}\src-tauri\target\release\dvrec.exe
+          # With the exact matching msedgedriver build (previous step), the
+          # session still fails to create with "DevToolsActivePort file
+          # doesn't exist" and tauri-driver's own log output showed nothing
+          # useful — so this run's log level is bumped to get real signal on
+          # what msedgedriver/the app are actually doing before the failure,
+          # per the issue's own suggested next step.
+          RUST_LOG: debug
