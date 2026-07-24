@@ -73,14 +73,28 @@ jobs:
       - name: Resolve msedgedriver matching the installed WebView2 Runtime
         run: node webdriver/scripts/install-matching-edgedriver.mjs
 
+      # Diagnostic (issue #42): the smoke test fails with "DevToolsActivePort
+      # file doesn't exist" and neither the exact driver/runtime version
+      # match nor RUST_LOG=debug produced any further signal — msedgedriver
+      # is a Microsoft binary that ignores RUST_LOG, and tauri-driver doesn't
+      # forward its stderr. Launch the built binary directly, with no
+      # WebView2 driver involved at all, to tell apart "the app itself fails
+      # to start on this runner" from "something specific to the automation
+      # harness breaks the launch".
+      - name: Diagnose whether the app launches standalone
+        shell: pwsh
+        run: |
+          $exe = "${{ github.workspace }}\src-tauri\target\release\dvrec.exe"
+          $proc = Start-Process -FilePath $exe -PassThru
+          Start-Sleep -Seconds 5
+          if ($proc.HasExited) {
+            Write-Host "dvrec.exe exited on its own within 5s, exit code: $($proc.ExitCode)"
+          } else {
+            Write-Host "dvrec.exe is still running after 5s (pid $($proc.Id)) - it launches fine standalone"
+            Stop-Process -Id $proc.Id -Force
+          }
+
       - name: Windows smoke test (launch + IPC)
         run: npm test --prefix webdriver
         env:
           TAURI_APP_BINARY: ${{ github.workspace }}\src-tauri\target\release\dvrec.exe
-          # With the exact matching msedgedriver build (previous step), the
-          # session still fails to create with "DevToolsActivePort file
-          # doesn't exist" and tauri-driver's own log output showed nothing
-          # useful — so this run's log level is bumped to get real signal on
-          # what msedgedriver/the app are actually doing before the failure,
-          # per the issue's own suggested next step.
-          RUST_LOG: debug
