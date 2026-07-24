@@ -11,6 +11,8 @@ import { promisify } from "node:util";
 import {
   resolveInstalledWebView2Version,
   edgeDriverDownloadUrl,
+  edgeDriverLatestReleaseUrl,
+  parseLatestReleaseVersion,
 } from "./edge-driver.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -26,22 +28,51 @@ async function runRegQuery(registryPath) {
   return stdout;
 }
 
+async function downloadDriver(version) {
+  const url = edgeDriverDownloadUrl(version);
+  console.log(`Downloading msedgedriver ${version} from ${url}`);
+  return fetch(url);
+}
+
+// Resolve the driver build to actually install: prefer an exact match for
+// the installed WebView2 Runtime version, but Microsoft doesn't publish a
+// driver for every patch version, so fall back to the latest release for
+// the same major version when the exact one 404s.
+async function resolveDriverDownload(version) {
+  const exact = await downloadDriver(version);
+  if (exact.ok) return exact;
+
+  console.warn(
+    `No msedgedriver build published for exact version ${version} ` +
+      `(${exact.status} ${exact.statusText}); falling back to the latest release for its major version.`,
+  );
+  const latestReleaseUrl = edgeDriverLatestReleaseUrl(version);
+  const latestReleaseResponse = await fetch(latestReleaseUrl);
+  if (!latestReleaseResponse.ok) {
+    throw new Error(
+      `Failed to resolve a fallback msedgedriver release from ${latestReleaseUrl}: ` +
+        `${latestReleaseResponse.status} ${latestReleaseResponse.statusText}`,
+    );
+  }
+  const fallbackVersion = parseLatestReleaseVersion(await latestReleaseResponse.text());
+  console.log(`Falling back to msedgedriver ${fallbackVersion}`);
+  return downloadDriver(fallbackVersion);
+}
+
 async function main() {
   const version = await resolveInstalledWebView2Version({ runRegQuery });
   console.log(`Detected installed WebView2 Runtime version: ${version}`);
 
-  const url = edgeDriverDownloadUrl(version);
+  const response = await resolveDriverDownload(version);
+  if (!response.ok) {
+    throw new Error(
+      `Failed to download msedgedriver: ${response.status} ${response.statusText}`,
+    );
+  }
+
   const destDir = path.resolve(__dirname, "..", ".edgedriver");
   await mkdir(destDir, { recursive: true });
   const zipPath = path.join(destDir, "edgedriver.zip");
-
-  console.log(`Downloading matching msedgedriver from ${url}`);
-  const response = await fetch(url);
-  if (!response.ok) {
-    throw new Error(
-      `Failed to download msedgedriver ${version}: ${response.status} ${response.statusText}`,
-    );
-  }
   await writeFile(zipPath, Buffer.from(await response.arrayBuffer()));
 
   await execFileAsync("powershell", [

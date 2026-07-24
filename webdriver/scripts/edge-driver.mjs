@@ -28,11 +28,41 @@ export function parseWebView2Version(regQueryOutput) {
   return match[1];
 }
 
-export function edgeDriverDownloadUrl(version, { platform = "win64" } = {}) {
+export function edgeDriverDownloadUrl(version) {
   if (!version) {
     throw new Error("edgeDriverDownloadUrl requires a non-empty version");
   }
-  return `https://msedgedriver.microsoft.com/${version}/edgedriver_${platform}.zip`;
+  return `https://msedgedriver.microsoft.com/${version}/edgedriver_win64.zip`;
+}
+
+function majorVersion(version) {
+  const major = String(version).split(".")[0];
+  if (!major || !/^\d+$/.test(major)) {
+    throw new Error(`Could not extract a major version from "${version}"`);
+  }
+  return major;
+}
+
+// Microsoft doesn't publish a driver build for every WebView2 patch
+// version, so an exact-version download can 404 even though the runtime is
+// genuinely installed. LATEST_RELEASE_<major>_WINDOWS resolves to a driver
+// build Microsoft guarantees exists for that major version, to fall back to.
+export function edgeDriverLatestReleaseUrl(version) {
+  return `https://msedgedriver.microsoft.com/LATEST_RELEASE_${majorVersion(version)}_WINDOWS`;
+}
+
+// The LATEST_RELEASE_* endpoints have historically returned the version
+// wrapped in UTF-16/BOM noise that a UTF-8 text decode turns into stray
+// control characters around each digit. Keep only what a version number is
+// made of.
+export function parseLatestReleaseVersion(responseText) {
+  const cleaned = responseText.replace(/[^\d.]/g, "");
+  if (!cleaned) {
+    throw new Error(
+      `LATEST_RELEASE response did not contain a version: ${JSON.stringify(responseText)}`,
+    );
+  }
+  return cleaned;
 }
 
 export async function resolveInstalledWebView2Version({
