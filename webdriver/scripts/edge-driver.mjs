@@ -57,7 +57,10 @@ export function edgeDriverLatestReleaseUrl(version) {
 // made of.
 export function parseLatestReleaseVersion(responseText) {
   const cleaned = responseText.replace(/[^\d.]/g, "");
-  if (!cleaned) {
+  // A real version is a dotted run of 2-4 numeric parts, not just "some
+  // digits happened to be in the response" (an HTML error page can contain
+  // stray digits like a year or an error code).
+  if (!/^\d+(\.\d+){1,3}$/.test(cleaned)) {
     throw new Error(
       `LATEST_RELEASE response did not contain a version: ${JSON.stringify(responseText)}`,
     );

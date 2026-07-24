@@ -41,10 +41,15 @@ async function downloadDriver(version) {
 async function resolveDriverDownload(version) {
   const exact = await downloadDriver(version);
   if (exact.ok) return exact;
+  if (exact.status !== 404) {
+    throw new Error(
+      `Failed to download msedgedriver ${version}: ${exact.status} ${exact.statusText}`,
+    );
+  }
 
   console.warn(
-    `No msedgedriver build published for exact version ${version} ` +
-      `(${exact.status} ${exact.statusText}); falling back to the latest release for its major version.`,
+    `No msedgedriver build published for exact version ${version} (404); ` +
+      `falling back to the latest release for its major version.`,
   );
   const latestReleaseUrl = edgeDriverLatestReleaseUrl(version);
   const latestReleaseResponse = await fetch(latestReleaseUrl);
